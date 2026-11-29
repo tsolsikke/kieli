@@ -6,7 +6,9 @@
 #
 # 作業ツリーには触らない。追跡しているファイルを作業用のディレクトリへコピーし、そこで 1 つずつ壊して
 # tools/check.sh を回す。壊し方ごとに、決めた検査が「落ちた」になり、ほかの検査が通ることを見る。
-# ネットワークは使わない(依存の壊し方は、作業用のディレクトリの中の path の crate を使う)。
+# 壊し方は、ネットワークを使わない(依存の壊し方は、作業用のディレクトリの中の path の crate を使う)。そのため、
+# 始めに cargo fetch --locked で、依存の crate を(どの target のものも)手元へ取っておく。壊し方の中の
+# cargo metadata --offline は、Windows 向けのものなど、ビルドでは取らない crate も要るため。
 #
 # 終わりの値:0 は全部の壊し方で期待どおりに落ちた、1 は期待と違うものがある。
 set -eu
@@ -17,6 +19,8 @@ work=$(mktemp -d)
 trap 'rm -rf "$work"' EXIT
 # ビルドの成果物は、壊し方の間で使い回す。
 export CARGO_TARGET_DIR="$work/target"
+
+(cd "$root" && cargo fetch --locked)
 
 fresh() {
     rm -rf "$work/tree"

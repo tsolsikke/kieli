@@ -288,7 +288,7 @@ Seinas の側の判定 [ADR4] 4 の「Seinas との統合」は、「テスト�
 | C11 | keymap の変更(入れ子で親の keymap に置き換わる場面)で、Kieli が新しい keymap で読み、virtual-keyboard にも新しい keymap を渡す。繰り返しは止まる | 偽。本物は、Smithay の 8a270232 を Seinas が取り込んだ後 [patches] |
 | C12 | text-input を使わないアプリでは変換せず、キーがそのまま届く。入力欄の外でも、設定した切り替えのキーだけは消費してモードを変える | 偽・本物(10 の R2 が前提) |
 | C13 | 入れ子(WSLg)で、親の IME との二重変換が起きない | 手 |
-| C14 | Kieli のログに、キー・未確定文字・確定した文字が出ない | 偽(ログの中身を確かめるテスト) |
+| C14 | Kieli のログに、キー・未確定文字・確定した文字が出ない。ログは kieli-wayland の決まった文(`crates/kieli-wayland/src/log.rs`)と OS のエラーの種類だけにする。ライブラリが標準エラーへ直に書く所も止める:wayland-backend(log の機能を有効にし、誤りを eprintln で書かせない)と libxkbcommon(xkb の context のログの段を Critical にする)。どちらも 2-1 のテストで見つけた | 偽(ログの中身を確かめるテスト)・本物(`tools/real-seinas.py`) |
 | C15 | Kieli のリポジトリの検査と CI が通る。kieli-core は第 1 段階の決まり(no_std、依存の一覧)を保つ。kieli-wayland は musl の静的ビルドと実行が通る | `tools/check.sh`、CI |
 
 ### 6.1 本物の text-input-v3 対応アプリの候補
