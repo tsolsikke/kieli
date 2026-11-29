@@ -7,12 +7,13 @@
 #![allow(dead_code)]
 
 use std::fs::File;
+use std::io::{BufRead, BufReader};
 use std::os::fd::{AsFd, OwnedFd};
 use std::os::unix::fs::FileExt;
 use std::path::PathBuf;
 use std::process::{Child, Command, Stdio};
-use std::sync::Arc;
 use std::sync::mpsc::{self, Receiver, RecvTimeoutError, Sender};
+use std::sync::{Arc, Mutex};
 use std::thread::{self, JoinHandle};
 use std::time::{Duration, Instant};
 
@@ -79,6 +80,10 @@ pub enum Order {
     Keymap(Vec<u8>),
     /// クライアントの接続を切る(緊急解除と同じく、エラーを送らずに閉じる)。
     Disconnect,
+    /// grab へ、キーの押下と解放の組を `count` 回続けて送る(evdev の番号)。
+    Taps(u32, usize),
+    /// true の間、クライアントから届く要求を読まない(kieli-wayland の送りを詰まらせる)。false で読み直す。
+    Stall(bool),
 }
 
 /// kieli-wayland から届いたもの。
@@ -153,8 +158,8 @@ impl Fake {
     }
 
     /// kieli-wayland を、この偽のコンポジタにつなぐ形で起こす。
-    pub fn spawn_kieli(&self, args: &[&str]) -> Child {
-        Command::new(env!("CARGO_BIN_EXE_kieli-wayland"))
+    pub fn spawn_kieli(&self, args: &[&str]) -> Kieli {
+        let child = Command::new(env!("CARGO_BIN_EXE_kieli-wayland"))
             .args(args)
             .env("WAYLAND_DISPLAY", &self.socket)
             .env("XDG_RUNTIME_DIR", &self.dir)
@@ -162,7 +167,8 @@ impl Fake {
             .stdout(Stdio::null())
             .stderr(Stdio::piped())
             .spawn()
-            .unwrap()
+            .unwrap();
+        Kieli::new(child)
     }
 }
 
@@ -176,24 +182,88 @@ impl Drop for Fake {
     }
 }
 
+/// 動いている kieli-wayland。標準エラーは、別のスレッドで 1 行ずつ読む。
+pub struct Kieli {
+    child: Child,
+    lines: Receiver<String>,
+    all: Arc<Mutex<Vec<String>>>,
+    reader: Option<JoinHandle<()>>,
+}
+
+impl Kieli {
+    pub fn new(mut child: Child) -> Self {
+        let stderr = child.stderr.take().unwrap();
+        let (sender, lines) = mpsc::channel();
+        let all = Arc::new(Mutex::new(Vec::new()));
+        let kept = all.clone();
+        let reader = thread::spawn(move || {
+            for line in BufReader::new(stderr).lines().map_while(Result::ok) {
+                kept.lock().unwrap().push(line.clone());
+                let _ = sender.send(line);
+            }
+        });
+        Self {
+            child,
+            lines,
+            all,
+            reader: Some(reader),
+        }
+    }
+
+    pub fn pid(&self) -> u32 {
+        self.child.id()
+    }
+
+    /// 標準エラーに `text` を含む行が出たか(待たない)。
+    pub fn has_said(&self, text: &str) -> bool {
+        while self.lines.try_recv().is_ok() {}
+        self.all
+            .lock()
+            .unwrap()
+            .iter()
+            .any(|line| line.contains(text))
+    }
+
+    /// 標準エラーに `text` を含む行が出るまで待つ。
+    pub fn wait_for(&self, text: &str) {
+        let deadline = Instant::now() + WAIT;
+        while !self.has_said(text) {
+            if Instant::now() > deadline {
+                panic!("kieli-wayland が「{text}」を出さない");
+            }
+            thread::sleep(Duration::from_millis(5));
+        }
+    }
+
+    /// 動いていれば true。
+    pub fn is_running(&mut self) -> bool {
+        self.child.try_wait().unwrap().is_none()
+    }
+
+    /// 使った CPU の時間(utime と stime の合計。単位はクロックのティック)。
+    pub fn cpu_ticks(&self) -> u64 {
+        let stat = std::fs::read_to_string(format!("/proc/{}/stat", self.pid())).unwrap();
+        // コマンドの名前の括弧の後ろから数える(14 番目が utime、15 番目が stime)。
+        let fields: Vec<&str> = stat[stat.rfind(')').unwrap() + 2..].split(' ').collect();
+        fields[11].parse::<u64>().unwrap() + fields[12].parse::<u64>().unwrap()
+    }
+}
+
 /// kieli-wayland が終わるのを待ち、終わりの値と標準エラーを返す。終わらなければ止めて、テストを落とす。
-pub fn wait_exit(mut child: Child) -> (Option<i32>, String) {
+pub fn wait_exit(mut kieli: Kieli) -> (Option<i32>, String) {
     let deadline = Instant::now() + WAIT;
     loop {
-        if let Some(status) = child.try_wait().unwrap() {
-            let mut stderr = String::new();
-            if let Some(mut pipe) = child.stderr.take() {
-                std::io::Read::read_to_string(&mut pipe, &mut stderr).unwrap();
+        if let Some(status) = kieli.child.try_wait().unwrap() {
+            if let Some(reader) = kieli.reader.take() {
+                reader.join().unwrap();
             }
+            let stderr = kieli.all.lock().unwrap().join("\n");
             return (status.code(), stderr);
         }
         if Instant::now() > deadline {
-            let _ = child.kill();
-            let _ = child.wait();
-            let mut stderr = String::new();
-            if let Some(mut pipe) = child.stderr.take() {
-                let _ = std::io::Read::read_to_string(&mut pipe, &mut stderr);
-            }
+            let _ = kieli.child.kill();
+            let _ = kieli.child.wait();
+            let stderr = kieli.all.lock().unwrap().join("\n");
             panic!("kieli-wayland が終わらない。標準エラー:\n{stderr}");
         }
         thread::sleep(Duration::from_millis(10));
@@ -273,6 +343,7 @@ fn serve(
         serial: 0,
     };
     let mut clients: Vec<Client> = Vec::new();
+    let mut stalled = false;
     loop {
         if stop.try_recv().is_ok() {
             return;
@@ -317,20 +388,39 @@ fn serve(
                     }
                     state.grab = None;
                 }
+                Order::Taps(key, count) => {
+                    if let Some(grab) = state.grab.clone() {
+                        for _ in 0..count {
+                            let serial = state.next_serial();
+                            grab.key(serial, 0, key, KeyState::Pressed);
+                            let serial = state.next_serial();
+                            grab.key(serial, 0, key, KeyState::Released);
+                        }
+                    }
+                }
+                Order::Stall(on) => stalled = on,
             }
         }
-        display.dispatch_clients(&mut state).unwrap();
+        if !stalled {
+            display.dispatch_clients(&mut state).unwrap();
+        }
         display.flush_clients().unwrap();
-        let backend = display.backend().poll_fd();
-        let mut fds = [
-            PollFd::new(&listener, PollFlags::IN),
-            PollFd::new(&backend, PollFlags::IN),
-        ];
         let timeout = rustix::event::Timespec {
             tv_sec: 0,
             tv_nsec: 5_000_000,
         };
-        let _ = rustix::event::poll(&mut fds, Some(&timeout));
+        if stalled {
+            // 読まない間は、届いた要求で起こされないよう、待ち受けのソケットだけを待つ。
+            let mut fds = [PollFd::new(&listener, PollFlags::IN)];
+            let _ = rustix::event::poll(&mut fds, Some(&timeout));
+        } else {
+            let backend = display.backend().poll_fd();
+            let mut fds = [
+                PollFd::new(&listener, PollFlags::IN),
+                PollFd::new(&backend, PollFlags::IN),
+            ];
+            let _ = rustix::event::poll(&mut fds, Some(&timeout));
+        }
     }
 }
 

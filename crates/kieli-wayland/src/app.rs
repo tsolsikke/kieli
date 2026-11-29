@@ -1,11 +1,12 @@
 //! コンポジタにつなぎ、input method・keyboard の grab・virtual-keyboard を扱う(`docs/stage2-design.md` の 2)。
 //!
-//! 今(第 2 段階の 2-1・2-2)は、変換をせず、grab で受けたキーを全部そのまま virtual-keyboard でアプリへ戻す。
+//! 今(第 2 段階の 2-1・2-2・2-3b)は、変換をせず、grab で受けたキーを全部そのまま virtual-keyboard でアプリへ戻す。
 //! keymap は xkbcommon で解釈し、届いたバイト列を自分の memfd に写して virtual-keyboard へ渡す。
+//! 送りが詰まったときの扱い(2.5)と、押下と離しの配り先の記録(2.2)を持つ。
 
-use std::collections::HashSet;
 use std::io;
 use std::os::fd::{AsFd, OwnedFd};
+use std::time::Duration;
 
 use rustix::event::{PollFd, PollFlags};
 use wayland_client::backend::WaylandError;
@@ -28,14 +29,52 @@ use crate::exit::Exit;
 use crate::keymap::{Keyboard, KeymapError};
 use crate::log::{Message, log, log_io};
 use crate::memfd;
+use crate::routes::{KeyRoutes, Route};
 use crate::switch::SwitchKeys;
+
+/// 送り待ちの量の上限の既定値(バイト。最後に送り終えてから、Kieli が出した要求の大きさの合計)。
+///
+/// virtual-keyboard の key の要求(20 バイト)で約 3,300 個、人が打つ速さ(1 秒に 10 回の押下と解放)で
+/// 約 160 秒ぶん。ここまでコンポジタが読まなければ、止まっていると見なして終わる。
+pub const DEFAULT_MAX_PENDING_BYTES: usize = 64 * 1024;
+
+/// POLLOUT を使わないときに、flush を試し直す間隔の既定値。ZeikOS の時計の分解能(10 ms)に合わせた。
+pub const DEFAULT_RETRY_INTERVAL: Duration = Duration::from_millis(10);
+
+/// 送り残しがあるときの待ち方(`docs/stage2-design.md` の 2.5)。
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum SendWait {
+    /// ソケットの POLLOUT も待つ(Linux の既定)。
+    PollOut,
+    /// POLLOUT を使わず、期限つきの poll の後に flush を試し直す(ZeikOS では、ソケットの POLLOUT が EINVAL になる)。
+    Retry(Duration),
+}
 
 /// 起動のときの設定。
 #[derive(Debug, Clone)]
 pub struct Options {
     /// 切り替えのキーの割り当て。`None` なら、受け取った keymap に合わせた既定([`SwitchKeys::default_for`])。
     pub switch_keys: Option<SwitchKeys>,
+    /// 送り残しがあるときの待ち方。
+    pub send_wait: SendWait,
+    /// 送り待ちの量の上限(バイト)。
+    pub max_pending_bytes: usize,
 }
+
+impl Default for Options {
+    fn default() -> Self {
+        Self {
+            switch_keys: None,
+            send_wait: SendWait::PollOut,
+            max_pending_bytes: DEFAULT_MAX_PENDING_BYTES,
+        }
+    }
+}
+
+/// 要求の大きさ(バイト。Wayland のメッセージの頭の 8 バイトと、fd でない引数 1 つにつき 4 バイト)。
+const KEY_REQUEST_BYTES: usize = 8 + 3 * 4;
+const MODIFIERS_REQUEST_BYTES: usize = 8 + 4 * 4;
+const KEYMAP_REQUEST_BYTES: usize = 8 + 2 * 4;
 
 /// `WAYLAND_DISPLAY` のコンポジタにつないで、終わるまで動く。
 pub fn run(options: Options) -> Exit {
@@ -71,8 +110,12 @@ struct State {
     switch_keys: SwitchKeys,
     /// virtual-keyboard へ渡した keymap の memfd。flush し終えるまで閉じない。
     sent_keymap: Option<OwnedFd>,
-    /// virtual-keyboard でアプリへ「押した」を渡したキー(evdev の番号)。「離した」は、ここにあるものだけ渡す。
-    forwarded: HashSet<u32>,
+    /// 押したキーの配り先。
+    routes: KeyRoutes,
+    /// 最後に送り終えてから出した要求の大きさの合計(送り待ちの量の上の見積もり)。
+    pending_bytes: usize,
+    /// 送りが詰まっている(flush が「今は送れない」を返した)。
+    stalled: bool,
     /// 受けた done の数(commit の serial)。
     done_count: u32,
     /// grab の repeat_info(1 秒あたりの回数、始めるまでのミリ秒)。繰り返しは 2-4 で入れる。
@@ -92,7 +135,9 @@ impl State {
             keyboard: None,
             switch_keys: SwitchKeys::none(),
             sent_keymap: None,
-            forwarded: HashSet::new(),
+            routes: KeyRoutes::default(),
+            pending_bytes: 0,
+            stalled: false,
             done_count: 0,
             repeat_info: None,
         }
@@ -191,6 +236,7 @@ impl State {
             copy.as_fd(),
             keyboard.bytes().len() as u32,
         );
+        self.queued(KEYMAP_REQUEST_BYTES);
         // fd は、送った要求を flush し終えるまで閉じない(event_loop が flush の後に閉じる)。
         self.sent_keymap = Some(copy);
         self.keyboard = Some(keyboard);
@@ -199,19 +245,25 @@ impl State {
         }
     }
 
-    /// grab でキーが届いた。今は全部そのまま virtual-keyboard で戻す。
+    /// grab でキーが届いた。今は全部そのまま virtual-keyboard で戻す(配り先はいつもアプリ)。
     fn on_key(&mut self, time: u32, key: u32, state: WEnum<KeyState>) {
-        let Some(virtual_keyboard) = &self.virtual_keyboard else {
+        let Some(virtual_keyboard) = self.virtual_keyboard.clone() else {
             return;
         };
         match state {
             WEnum::Value(KeyState::Pressed) => {
-                self.forwarded.insert(key);
+                self.routes.press(key, Route::Application);
                 virtual_keyboard.key(time, key, KeyState::Pressed.into());
+                self.queued(KEY_REQUEST_BYTES);
             }
-            WEnum::Value(KeyState::Released) if self.forwarded.remove(&key) => {
-                virtual_keyboard.key(time, key, KeyState::Released.into());
-            }
+            WEnum::Value(KeyState::Released) => match self.routes.release(key) {
+                Some(Route::Application) => {
+                    virtual_keyboard.key(time, key, KeyState::Released.into());
+                    self.queued(KEY_REQUEST_BYTES);
+                }
+                // 消費した押下の「離した」と、押したことを覚えていないキーの「離した」は、どこへも渡さない。
+                Some(Route::Consumed) | None => {}
+            },
             _ => {}
         }
     }
@@ -220,13 +272,54 @@ impl State {
         if let Some(keyboard) = &mut self.keyboard {
             keyboard.update_modifiers(depressed, latched, locked, group);
         }
-        if let Some(virtual_keyboard) = &self.virtual_keyboard {
+        if let Some(virtual_keyboard) = self.virtual_keyboard.clone() {
             virtual_keyboard.modifiers(depressed, latched, locked, group);
+            self.queued(MODIFIERS_REQUEST_BYTES);
+        }
+    }
+
+    /// 要求を 1 つ出した。送り待ちの量が上限を越えたら、終わる。
+    fn queued(&mut self, bytes: usize) {
+        self.pending_bytes = self.pending_bytes.saturating_add(bytes);
+        if self.pending_bytes > self.options.max_pending_bytes {
+            if self.exit.is_none() {
+                log(Message::SendQueueFull);
+            }
+            self.finish(Exit::Stalled);
+        }
+    }
+
+    /// flush の結果を覚える。送り終えたら true、まだ送り残しがあれば false。
+    fn flushed(&mut self, result: Result<(), WaylandError>) -> Result<bool, WaylandError> {
+        match result {
+            Ok(()) => {
+                if self.stalled {
+                    log(Message::SendResumed);
+                    self.stalled = false;
+                }
+                self.pending_bytes = 0;
+                // keymap の fd は、flush し終えたので閉じてよい。
+                self.sent_keymap = None;
+                Ok(true)
+            }
+            Err(WaylandError::Io(error)) if error.kind() == io::ErrorKind::WouldBlock => {
+                if !self.stalled {
+                    log(Message::SendStalled);
+                    self.stalled = true;
+                }
+                Ok(false)
+            }
+            Err(error) => Err(error),
         }
     }
 }
 
 /// 自分で poll を回すイベントループ(`docs/stage2-design.md` の 2.5)。
+///
+/// - 送り残しが無いときは、ソケットの POLLIN だけを、期限なしで待つ。
+/// - 送り残しがあるときは、[`SendWait::PollOut`] なら POLLOUT も待ち、[`SendWait::Retry`] なら期限つきで
+///   POLLIN だけを待って、起きるたびに flush を試し直す。
+/// - poll が EINTR を返したら、そのまま次の回へ進む(flush と dispatch もやり直す)。
 fn event_loop(connection: &Connection, queue: &mut EventQueue<State>, state: &mut State) -> Exit {
     loop {
         if let Err(error) = queue.dispatch_pending(state) {
@@ -237,32 +330,27 @@ fn event_loop(connection: &Connection, queue: &mut EventQueue<State>, state: &mu
             let _ = connection.flush();
             return exit;
         }
-        let want_write = match connection.flush() {
-            Ok(()) => {
-                // keymap の fd は、flush し終えたので閉じてよい。
-                state.sent_keymap = None;
-                false
-            }
-            // 送り残しがある間だけ、POLLOUT も待つ(Linux)。送りの詰まりの扱いは 2-3b で固める。
-            Err(WaylandError::Io(error)) if error.kind() == io::ErrorKind::WouldBlock => true,
+        let sent = match state.flushed(connection.flush()) {
+            Ok(sent) => sent,
             Err(error) => return wayland_failed(error),
         };
         let Some(guard) = queue.prepare_read() else {
             continue;
         };
-        let mut flags = PollFlags::IN;
-        if want_write {
-            flags |= PollFlags::OUT;
-        }
+        let (flags, timeout) = match (sent, state.options.send_wait) {
+            (true, _) => (PollFlags::IN, None),
+            (false, SendWait::PollOut) => (PollFlags::IN | PollFlags::OUT, None),
+            (false, SendWait::Retry(interval)) => (PollFlags::IN, Some(timespec(interval))),
+        };
         let ready = {
             let fd = guard.connection_fd();
             let mut fds = [PollFd::new(&fd, flags)];
-            match rustix::event::poll(&mut fds, None) {
+            match rustix::event::poll(&mut fds, timeout.as_ref()) {
                 Ok(_) => fds[0].revents(),
                 Err(rustix::io::Errno::INTR) => continue,
                 Err(error) => {
-                    log_io(Message::Disconnected, &error.into());
-                    return Exit::Disconnected;
+                    log_io(Message::PollFailed, &error.into());
+                    return Exit::Failure;
                 }
             }
         };
@@ -273,6 +361,13 @@ fn event_loop(connection: &Connection, queue: &mut EventQueue<State>, state: &mu
                 Err(error) => return wayland_failed(error),
             }
         }
+    }
+}
+
+fn timespec(duration: Duration) -> rustix::event::Timespec {
+    rustix::event::Timespec {
+        tv_sec: duration.as_secs() as _,
+        tv_nsec: duration.subsec_nanos() as _,
     }
 }
 

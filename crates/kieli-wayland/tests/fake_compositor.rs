@@ -106,7 +106,7 @@ fn no_compositor_ends_the_ime() {
         .stderr(std::process::Stdio::piped())
         .spawn()
         .unwrap();
-    let (code, stderr) = wait_exit(child);
+    let (code, stderr) = wait_exit(fake::Kieli::new(child));
     assert_eq!(code, Some(10), "{stderr}");
     assert_only_known_messages(&stderr);
 }

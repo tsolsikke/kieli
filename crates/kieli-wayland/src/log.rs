@@ -37,11 +37,19 @@ pub enum Message {
     KeymapCopyFailed,
     /// 切り替えのキーが、今の keymap の中に 1 つも無い。
     NoSwitchKeys,
+    /// コンポジタが要求を読まず、送りが詰まった(送れるようになるまで待つ)。
+    SendStalled,
+    /// 詰まっていた送りが、送り終わった。
+    SendResumed,
+    /// 送り待ちの量が上限を越えた(コンポジタが止まっていると見なして終わる)。
+    SendQueueFull,
+    /// poll が、EINTR のほかの誤りを返した。
+    PollFailed,
 }
 
 impl Message {
     /// 出せる文の全部(テストで、ログの行がこの中のどれかであることを確かめる)。
-    pub const ALL: [Message; 14] = [
+    pub const ALL: [Message; 18] = [
         Message::Connected,
         Message::Ready,
         Message::CannotConnect,
@@ -56,6 +64,10 @@ impl Message {
         Message::KeymapRejected,
         Message::KeymapCopyFailed,
         Message::NoSwitchKeys,
+        Message::SendStalled,
+        Message::SendResumed,
+        Message::SendQueueFull,
+        Message::PollFailed,
     ];
 
     /// 文。
@@ -79,6 +91,12 @@ impl Message {
             Message::KeymapRejected => "xkbcommon cannot compile the keymap",
             Message::KeymapCopyFailed => "cannot make the keymap for the virtual keyboard",
             Message::NoSwitchKeys => "no key in the keymap switches the input mode",
+            Message::SendStalled => "the compositor does not read the requests; waiting to send",
+            Message::SendResumed => "the waiting requests were sent",
+            Message::SendQueueFull => {
+                "too many requests wait for the compositor; the compositor seems to be stuck"
+            }
+            Message::PollFailed => "poll failed",
         }
     }
 }

@@ -15,6 +15,8 @@ pub enum Exit {
     Disconnected = 13,
     /// プロトコルのエラーや、keymap を扱えないなど、続けられない誤り。
     Failure = 14,
+    /// コンポジタが要求を読まず、送り待ちの量が上限を越えた。
+    Stalled = 15,
 }
 
 impl Exit {

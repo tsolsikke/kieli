@@ -79,6 +79,7 @@ grab の `key` イベント(serial、時刻、evdev のキーの番号、押し�
 3. 入力文脈がアクティブなら(3.4)、`Session::handle` を呼ぶ。アクティブでなければ、3.6 の決まりで扱う。
 4. `Outcome` に従って、input-method の要求と virtual-keyboard のキーを送る(3.5)。
 5. 押したキーの配り先(Kieli が消費した、または virtual-keyboard でアプリへ渡した)を、キーの番号ごとに覚える。離したキーは、押したときに渡したものだけを渡す。押したときに Kieli が消費したキーの「離した」は、どこへも渡さない(繰り返しの途中で消費しなくなったときも同じ。3.7)。この配り先の記録は、2-4(繰り返し)の前に固める(7)。
+   - 記録の片付け方(2-3b で決めた形。2026-11-30。`crates/kieli-wayland/src/routes.rs`):keymap が替わっても消さない(キーの番号は keymap に依らない)。deactivate でも消さず、アプリへ渡した押下の「離した」は virtual-keyboard で渡す(渡した先が今もフォーカスを持つかは、Seinas が見る [ADR4] 1.9)。消費した押下の「離した」は、どこへも渡さない。接続が切れたらプロセスごと終わり、virtual-keyboard で押したままのキーは Seinas が離す [ADR4] 1.9。押したことを覚えていないキーの「離した」は、どこへも渡さない。
 
 `modifiers` イベントは、XKB の状態に入れ、そのまま virtual-keyboard の `modifiers` で送り返す(アプリの修飾キーの状態を、物理のキーボードと合わせるため)。Seinas は、IME が grab で受けた物理の modifiers を送り返すのを、ふつうの形としている [ADR4] 1.9「modifiers の限り」。
 
@@ -127,6 +128,10 @@ grab の `key` イベント(serial、時刻、evdev のキーの番号、押し�
   - ZeikOS:POLLOUT が使えない(8.3)ので、期限つきの poll(短い timeout)で flush を試し直す。
   - どちらも、送り待ちの量に上限を付ける。上限を越えたら、ログに出して終わる(4.1 と同じ扱い)。これは、ADR 0004 で取り消した「キーへの返事のタイムアウト」[ADR4]「取り消した決定」とは別のもので、Seinas の応答を待つものではない。
 - EAGAIN・部分送信・EINTR・切断のどれでも、止まったり空回りしたりしないこと(2-1 と 2-5 のテストで確かめる。7)。
+- 値(2-3b で決めた形。2026-11-30):
+  - 送り待ちの量は、最後に送り終えて(flush が成功して)から Kieli が出した要求の大きさの合計で見積もる(wayland-backend の送りのバッファは、クライアントの側では上限が無く、中の量を読めないため)。上限の既定は 64 KiB(virtual-keyboard の key の要求で約 3,300 個、人が打つ速さで約 160 秒ぶん)。越えたら `too many requests wait for the compositor; the compositor seems to be stuck` を出して、終わりの値 15 で終わる。`--max-pending-bytes` で変えられる。
+  - 待ち方は、起動の引数 `--send-wait pollout`(既定)と `--send-wait retry` で選ぶ。retry の試し直しの間隔は 10 ms(ZeikOS の時計の分解能に合わせた)。
+  - 詰まったら `the compositor does not read the requests; waiting to send`、送り終えたら `the waiting requests were sent` を、1 回ずつ出す。
 - fd の付いた要求を、ライブラリが 1 回の sendmsg にまとめるかを、採る版(wayland-client 0.31.15 と wayland-backend 0.3.17 の予定)で確かめる。Seinas の側の調べでは、wayland-backend は溜まった fd をまとめて送る。まとめる場合は、fd の付いた要求を送ったら、すぐに flush する(8.2)。
 
 ## 3. kieli-core との境目

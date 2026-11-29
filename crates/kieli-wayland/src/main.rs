@@ -6,14 +6,18 @@
 
 use std::process::ExitCode;
 
-use kieli_wayland::app::{self, Options};
+use kieli_wayland::app::{self, DEFAULT_RETRY_INTERVAL, Options, SendWait};
 use kieli_wayland::exit::Exit;
 use kieli_wayland::switch::SwitchKeys;
 
-const USAGE: &str = "使い方: kieli-wayland [--switch-keys FILE | --no-switch-keys]
+const USAGE: &str = "使い方: kieli-wayland [--switch-keys FILE | --no-switch-keys] [--send-wait pollout|retry]
+                     [--max-pending-bytes N]
 WAYLAND_DISPLAY のコンポジタに、IME としてつなぎます。
-  --switch-keys FILE  入力モードの切り替えのキーを、FILE の割り当てにする(例は examples/kieli-wayland/)
-  --no-switch-keys    切り替えのキーを割り当てない
+  --switch-keys FILE     入力モードの切り替えのキーを、FILE の割り当てにする(例は examples/kieli-wayland/)
+  --no-switch-keys       切り替えのキーを割り当てない
+  --send-wait pollout    送りが詰まったら、ソケットの POLLOUT を待つ(既定。Linux 向け)
+  --send-wait retry      送りが詰まったら、POLLOUT を使わず、10 ms ごとに送り直す(ZeikOS 向け)
+  --max-pending-bytes N  送り待ちの量の上限(バイト。既定は 65536)。越えたら終わる(終わりの値 15)
 既定の切り替えのキーは、keymap が日本語の配列のときだけ、半角/全角・カタカナ/ひらがな・英数・無変換です。
 ほかの配列(us など)には既定がありません。";
 
@@ -34,23 +38,41 @@ fn main() -> ExitCode {
 
 /// 起動のオプションを読む。`--help` なら `None`。
 fn parse_args(mut args: impl Iterator<Item = String>) -> Result<Option<Options>, String> {
-    let mut switch_keys = None;
+    let mut options = Options::default();
     while let Some(arg) = args.next() {
         match arg.as_str() {
             "-h" | "--help" => return Ok(None),
-            "--no-switch-keys" => switch_keys = Some(SwitchKeys::none()),
+            "--no-switch-keys" => options.switch_keys = Some(SwitchKeys::none()),
+            "--send-wait" => {
+                options.send_wait = match args.next().as_deref() {
+                    Some("pollout") => SendWait::PollOut,
+                    Some("retry") => SendWait::Retry(DEFAULT_RETRY_INTERVAL),
+                    _ => {
+                        return Err(String::from(
+                            "--send-wait には、pollout か retry を付けてください",
+                        ));
+                    }
+                };
+            }
+            "--max-pending-bytes" => {
+                options.max_pending_bytes = args
+                    .next()
+                    .and_then(|value| value.parse().ok())
+                    .filter(|&value| value > 0)
+                    .ok_or("--max-pending-bytes には、1 以上の整数を付けてください")?;
+            }
             "--switch-keys" => {
                 let path = args
                     .next()
                     .ok_or("--switch-keys には、設定のファイルを付けてください")?;
                 let text = std::fs::read_to_string(&path)
                     .map_err(|error| format!("設定のファイルを読めません({:?})", error.kind()))?;
-                switch_keys = Some(SwitchKeys::parse(&text).map_err(|error| {
+                options.switch_keys = Some(SwitchKeys::parse(&text).map_err(|error| {
                     format!("設定のファイルの {} 行目を読めません", error.line)
                 })?);
             }
             _ => return Err(String::from("知らないオプションがあります")),
         }
     }
-    Ok(Some(Options { switch_keys }))
+    Ok(Some(options))
 }
