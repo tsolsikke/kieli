@@ -1,0 +1,12 @@
+[package]
+name = "kieli-wayland"
+description = "Kieli の Wayland の接続層(input-method-v2 と virtual-keyboard-v1 でコンポジタにつなぐ IME)"
+version.workspace = true
+edition.workspace = true
+license.workspace = true
+repository.workspace = true
+publish.workspace = true
+
+[dependencies]
+kieli-core = { path = "../kieli-core" }
+xkbcommon.workspace = true

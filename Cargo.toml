@@ -3,6 +3,7 @@ resolver = "3"
 members = [
     "crates/kieli-core",
     "crates/kieli-cli",
+    "crates/kieli-wayland",
 ]
 
 [workspace.package]
@@ -11,3 +12,7 @@ edition = "2024"
 license = "MIT"
 repository = "https://github.com/tsolsikke/kieli"
 publish = false
+
+# kieli-wayland が使う crate。版は Seinas の Cargo.lock(b7c71d4)とそろえ、ここで固定する。
+[workspace.dependencies]
+xkbcommon = { version = "=0.8.0", default-features = false }

@@ -14,10 +14,14 @@ jobs:
     runs-on: ubuntu-24.04
     steps:
       - uses: actions/checkout@v7
-      # rust-toolchain.toml の版と、そこに書いた component と target(x86_64-unknown-none)を入れる。
+      # kieli-wayland が使う libxkbcommon と、テストが keymap を作るための xkb のファイル。
+      - name: Cのライブラリとxkbのファイルを入れる
+        run: sudo apt-get update && sudo apt-get install -y libxkbcommon-dev xkb-data
+      # rust-toolchain.toml の版と、そこに書いた component と target を入れる。
       - name: Rustを入れる(rust-toolchain.tomlのバージョン)
         run: rustup show active-toolchain || rustup toolchain install
       - name: 検査
         run: tools/check.sh
       - name: 検査が壊したときに落ちること
         run: tools/check-sabotage.sh
+
