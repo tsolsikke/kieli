@@ -15,4 +15,10 @@ publish = false
 
 # kieli-wayland が使う crate。版は Seinas の Cargo.lock(b7c71d4)とそろえ、ここで固定する。
 [workspace.dependencies]
+wayland-client = "=0.31.15"
+# log:wayland-backend が、誤りを標準エラーへ直に書くのを止める(ログは kieli-wayland の決まった文だけにする)。
+wayland-backend = { version = "=0.3.17", features = ["log"] }
+wayland-server = "=0.31.14"
+wayland-protocols-misc = { version = "=0.3.12", default-features = false }
 xkbcommon = { version = "=0.8.0", default-features = false }
+rustix = { version = "=1.1.5", default-features = false, features = ["std", "fs", "mm", "event"] }

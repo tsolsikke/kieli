@@ -25,3 +25,16 @@ jobs:
       - name: 検査が壊したときに落ちること
         run: tools/check-sabotage.sh
 
+  musl:
+    name: kieli-wayland の musl での静的ビルド
+    runs-on: ubuntu-24.04
+    steps:
+      - uses: actions/checkout@v7
+      - name: ビルドの道具を入れる
+        run: sudo apt-get update && sudo apt-get install -y musl-tools meson ninja-build bison
+      - name: Rustを入れる(rust-toolchain.tomlのバージョン)
+        run: rustup show active-toolchain || rustup toolchain install
+      - name: 静的ビルド(libxkbcommon もソースから作る)
+        run: tools/build-musl.sh
+      - name: 静的にリンクされていること
+        run: file target/x86_64-unknown-linux-musl/release/kieli-wayland | grep -q 'static'

@@ -4,7 +4,7 @@ Kieli は、Rust で作る日本語 IME です。既存の IME(Anthy など)の�
 
 ## 今の段階
 
-第 1 段階の途中です。kieli-core で、ローマ字からひらがなへの変換と、編集・確定・取消が動きます(かな漢字変換はまだ無い)。kieli-cli で、1 行ずつ読む形で試せます。設計は `docs/design.md` にあります。第 2 段階(kieli-wayland と Seinas との統合)の設計は `docs/stage2-design.md` にあります。
+第 1 段階(kieli-core と kieli-cli)ができ、第 2 段階(kieli-wayland と Seinas との統合)の途中です。kieli-core で、ローマ字からひらがなへの変換と、編集・確定・取消が動きます(かな漢字変換はまだ無い)。kieli-cli で、1 行ずつ読む形で試せます。kieli-wayland は、今は Seinas に IME としてつなぎ、キーを変換せずにそのままアプリへ戻します(第 2 段階の 2-1・2-2)。設計は `docs/design.md`(第 1 段階)と `docs/stage2-design.md`(第 2 段階)にあります。
 
 | 段階 | 内容 | 判定 |
 | --- | --- | --- |
@@ -20,7 +20,7 @@ Kieli は、Rust で作る日本語 IME です。既存の IME(Anthy など)の�
 | --- | --- |
 | `crates/kieli-core` | 変換の規則と、入力セッションの状態。`no_std` + `alloc`。Wayland・fd・serial・COM・描画・OS 固有のキーコードを持ち込まない |
 | `crates/kieli-cli` | kieli-core の最初の利用者。ホストの端末で、1 行ずつ読む形で試す |
-| `kieli-wayland`(第 2 段階で足す) | 別のプロセスの IME として、標準の input-method-v2 と virtual-keyboard-v1 でコンポジタにつなぐ。Kieli 専用のプロトコルは作らない |
+| `crates/kieli-wayland` | 別のプロセスの IME として、標準の input-method-v2 と virtual-keyboard-v1 でコンポジタにつなぐ。Kieli 専用のプロトコルは作らない |
 
 ほかの OS には、kieli-core の上に OS ごとの接続層を作ります(将来の Windows 11 の TSF など)。
 
@@ -54,6 +54,21 @@ tools/check.sh
 - kieli-core の依存が、`tools/core-deps.allow` の一覧の中だけであること。Wayland・OS・描画の crate が入ったら落ちる
 
 `tools/check-sabotage.sh` は、上の検査を 1 つずつわざと壊し、それぞれが落ちることを確かめます(作業ツリーには触らず、コピーの中で行う)。
+
+## kieli-wayland を動かす
+
+`WAYLAND_DISPLAY` に、コンポジタの IME のためのソケット(入れ子の Seinas では `seinas-0-ime`)を入れて起動します。
+
+```bash
+WAYLAND_DISPLAY=seinas-0-ime target/debug/kieli-wayland
+```
+
+- 接続が切れたら(Seinas の緊急解除 Alt+Shift+F12、Seinas の終わり)、つなぎ直さずに終わります。起こし直すのは手で行います。
+- 終わりの値:2 は起動のオプションの誤り、10 はつなげない、11 は IME のための global が無い、12 はほかの IME がつないでいる(unavailable)、13 は接続が切れた、14 は続けられない誤り(プロトコルのエラー、keymap を扱えない)。
+- 切り替えのキーの既定は、keymap が日本語の配列のときだけ(半角/全角・カタカナ/ひらがな・英数・無変換)です。us 配列などでは、`--switch-keys examples/kieli-wayland/switch-keys-us.conf` のように割り当てを渡します。
+- ログには、決まった文だけを出します(キーや文字は出しません)。
+
+本物の Seinas(入れ子)での確かめは `tools/real-seinas.py` で、musl の静的ビルドは `tools/build-musl.sh` で行います。結果の記録は `docs/records/` にあります。
 
 ## ライセンス
 

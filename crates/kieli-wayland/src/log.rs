@@ -1,0 +1,94 @@
+//! ログ。
+//!
+//! ふだんのログに、キー・keysym・未確定文字・確定した文字・周りの文字を出さない(`docs/stage2-design.md` の
+//! 5 の S16、6 の C14)。そのため、出せる文は [`Message`] の決まった文だけにし、入力から作った値を文に入れない。
+//! 添えてよいのは、OS のエラーの種類([`std::io::ErrorKind`])だけ。
+
+use std::io;
+
+/// ログに出せる文。
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum Message {
+    /// コンポジタにつないだ。
+    Connected,
+    /// input method と keyboard の grab と virtual-keyboard ができ、キーを受けられる。
+    Ready,
+    /// `WAYLAND_DISPLAY` のソケットにつなげない。
+    CannotConnect,
+    /// seat が無い。
+    NoSeat,
+    /// input-method-v2 の global が無い(IME のためのソケットでない、キーボードの無い seat など)。
+    NoInputMethodGlobal,
+    /// virtual-keyboard-v1 の global が無い。
+    NoVirtualKeyboardGlobal,
+    /// ほかの IME がつないでいる(`unavailable` を受けた)。
+    Unavailable,
+    /// コンポジタとの接続が切れた(緊急解除、コンポジタの終わりなど)。
+    Disconnected,
+    /// コンポジタからプロトコルのエラーを受けた。
+    ProtocolError,
+    /// grab で届いた keymap が XKB の形式でない。
+    KeymapNotXkb,
+    /// grab で届いた keymap を読めない。
+    KeymapUnreadable,
+    /// grab で届いた keymap を、XKB で解釈できない。
+    KeymapRejected,
+    /// virtual-keyboard へ渡す keymap の memfd を作れない。
+    KeymapCopyFailed,
+    /// 切り替えのキーが、今の keymap の中に 1 つも無い。
+    NoSwitchKeys,
+}
+
+impl Message {
+    /// 出せる文の全部(テストで、ログの行がこの中のどれかであることを確かめる)。
+    pub const ALL: [Message; 14] = [
+        Message::Connected,
+        Message::Ready,
+        Message::CannotConnect,
+        Message::NoSeat,
+        Message::NoInputMethodGlobal,
+        Message::NoVirtualKeyboardGlobal,
+        Message::Unavailable,
+        Message::Disconnected,
+        Message::ProtocolError,
+        Message::KeymapNotXkb,
+        Message::KeymapUnreadable,
+        Message::KeymapRejected,
+        Message::KeymapCopyFailed,
+        Message::NoSwitchKeys,
+    ];
+
+    /// 文。
+    pub fn text(self) -> &'static str {
+        match self {
+            Message::Connected => "connected to the compositor",
+            Message::Ready => "the input method is ready",
+            Message::CannotConnect => "cannot connect to the compositor",
+            Message::NoSeat => "the compositor offers no seat",
+            Message::NoInputMethodGlobal => {
+                "the compositor does not offer zwp_input_method_manager_v2 (is WAYLAND_DISPLAY the socket for the input method?)"
+            }
+            Message::NoVirtualKeyboardGlobal => {
+                "the compositor does not offer zwp_virtual_keyboard_manager_v1"
+            }
+            Message::Unavailable => "another input method is running (unavailable)",
+            Message::Disconnected => "the connection to the compositor was closed",
+            Message::ProtocolError => "the compositor sent a protocol error",
+            Message::KeymapNotXkb => "the keymap is not in the xkb format",
+            Message::KeymapUnreadable => "cannot read the keymap",
+            Message::KeymapRejected => "xkbcommon cannot compile the keymap",
+            Message::KeymapCopyFailed => "cannot make the keymap for the virtual keyboard",
+            Message::NoSwitchKeys => "no key in the keymap switches the input mode",
+        }
+    }
+}
+
+/// 文を 1 行出す。
+pub fn log(message: Message) {
+    eprintln!("kieli-wayland: {}", message.text());
+}
+
+/// 文と、OS のエラーの種類を 1 行出す。
+pub fn log_io(message: Message, error: &io::Error) {
+    eprintln!("kieli-wayland: {} ({:?})", message.text(), error.kind());
+}

@@ -9,4 +9,12 @@ publish.workspace = true
 
 [dependencies]
 kieli-core = { path = "../kieli-core" }
+wayland-client.workspace = true
+wayland-backend.workspace = true
+wayland-protocols-misc = { workspace = true, features = ["client"] }
 xkbcommon.workspace = true
+rustix.workspace = true
+
+[dev-dependencies]
+wayland-server.workspace = true
+wayland-protocols-misc = { workspace = true, features = ["server"] }
