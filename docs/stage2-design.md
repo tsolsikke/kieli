@@ -106,6 +106,7 @@ grab の `key` イベント(serial、時刻、evdev のキーの番号、押し�
 
 - `Char` は、物理のキーの位置ではなく、keymap から得た文字で作る(`docs/design.md` の 1.6 の決定)。
 - 切り替えのキーの割り当ては、変えたり無くしたりできるようにする(9 の決定 4・7)。us 配列には既定の割り当てを置かず、設定の例を同梱する。割り当てが無いときは、起動のログに、切り替えのキーが決まっていないことを出す。
+- 既定の割り当てを使うかは、受け取った keymap の最初の layout の名前で決める(`Japanese` のときだけ使う。2-2 で決めた形。2026-11-30)。理由:us(pc105)の keymap にも、evdev の 93・94 に `Hiragana_Katakana`・`Muhenkan` があり、keysym の有り無しでは jp106 と見分けられないため(2026-11-30 にこのホストの xkb のファイルで確かめた)。キーを押したときの判定は、keysym で行う(決定 7 のまま)。
 - XKB の扱いには、Seinas と同じ `xkbcommon` crate(0.8.0。libxkbcommon を使う)を使う(9 の決定 2)。keymap は自分で作らず、受け取ったものを解釈する。modifiers の反映と、実行中の keymap の変更も確かめる。Kieli の依存で、musl の静的ビルドと実行が通るかを、2-1 の早い所で確かめる。
 
 ### 2.4 virtual-keyboard の keymap
