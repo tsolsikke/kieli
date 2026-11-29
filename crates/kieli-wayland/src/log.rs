@@ -45,11 +45,19 @@ pub enum Message {
     SendQueueFull,
     /// poll が、EINTR のほかの誤りを返した。
     PollFailed,
+    /// poll が、ソケットの POLLOUT を受け付けない(EINVAL)ので、期限つきの poll での送り直しに切り替えた。
+    PollOutUnsupported,
+    /// SIGTERM で終わる。
+    StoppedBySigterm,
+    /// SIGINT で終わる。
+    StoppedBySigint,
+    /// シグナルの処理の関数を入れられない。
+    SignalsNotInstalled,
 }
 
 impl Message {
     /// 出せる文の全部(テストで、ログの行がこの中のどれかであることを確かめる)。
-    pub const ALL: [Message; 18] = [
+    pub const ALL: [Message; 22] = [
         Message::Connected,
         Message::Ready,
         Message::CannotConnect,
@@ -68,6 +76,10 @@ impl Message {
         Message::SendResumed,
         Message::SendQueueFull,
         Message::PollFailed,
+        Message::PollOutUnsupported,
+        Message::StoppedBySigterm,
+        Message::StoppedBySigint,
+        Message::SignalsNotInstalled,
     ];
 
     /// 文。
@@ -97,6 +109,12 @@ impl Message {
                 "too many requests wait for the compositor; the compositor seems to be stuck"
             }
             Message::PollFailed => "poll failed",
+            Message::PollOutUnsupported => {
+                "poll does not take POLLOUT on the socket; the requests are sent again every 10 ms instead"
+            }
+            Message::StoppedBySigterm => "stopped by SIGTERM",
+            Message::StoppedBySigint => "stopped by SIGINT",
+            Message::SignalsNotInstalled => "cannot install the signal handlers",
         }
     }
 }

@@ -175,3 +175,22 @@ fn a_disconnection_while_stalled_ends_the_ime_with_pollout() {
 fn a_disconnection_while_stalled_ends_the_ime_with_retries() {
     disconnect_while_stalled("stall-disconnect-retry", &["--send-wait", "retry"]);
 }
+
+#[test]
+fn sigterm_while_stalled_ends_the_ime_cleanly() {
+    // 詰まって POLLOUT を待っている poll も、SIGTERM の EINTR で戻り、終わる。
+    let config = Config::ime_socket();
+    let keymap = config.keymap.clone();
+    let fake = Fake::start("stall-sigterm", config);
+    let kieli = fake.spawn_kieli(&[]);
+    ready(&fake, &keymap);
+    stall(&fake, &kieli);
+    // SAFETY: 自分が起こした子のプロセスの pid へ、シグナルを送るだけ。
+    assert_eq!(
+        unsafe { libc::kill(kieli.pid() as libc::pid_t, libc::SIGTERM) },
+        0
+    );
+    let (code, stderr) = wait_exit(kieli);
+    assert_eq!(code, Some(0), "{stderr}");
+    assert!(stderr.contains("stopped by SIGTERM"), "{stderr}");
+}

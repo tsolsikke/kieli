@@ -85,6 +85,7 @@ sabotage_dep_wayland() { fake_dep wayland-client; echo wayland-client >> tools/c
 sabotage_target_missing() { :; }
 # kieli-wayland の送りの詰まりと、押下と離しの配り先(第 2 段階の 2-3b)。どれも、直す前の形か、空回りする形に戻す。
 app=crates/kieli-wayland/src/app.rs
+wait=crates/kieli-wayland/src/wait.rs
 # 送り待ちの量の上限が効かない。
 sabotage_send_limit() {
     sed -i 's|if self.pending_bytes > self.options.max_pending_bytes {|if self.pending_bytes > self.options.max_pending_bytes.saturating_mul(1 << 20) {|' "$app"
@@ -92,13 +93,13 @@ sabotage_send_limit() {
 }
 # 送り残しがあっても POLLOUT を待たない(2-1 より前の形。詰まると、読み直されても送らずに止まる)。
 sabotage_send_hang() {
-    sed -i 's|(false, SendWait::PollOut) => (PollFlags::IN \| PollFlags::OUT, None),|(false, SendWait::PollOut) => (PollFlags::IN, None),|' "$app"
-    grep -q '(false, SendWait::PollOut) => (PollFlags::IN, None),' "$app"
+    sed -i 's|(false, SendWait::PollOut) => (PollFlags::IN \| PollFlags::OUT, None),|(false, SendWait::PollOut) => (PollFlags::IN, None),|' "$wait"
+    grep -q '(false, SendWait::PollOut) => (PollFlags::IN, None),' "$wait"
 }
 # POLLOUT を使わない動き方で、試し直しの間隔が短すぎる(空回り)。
 sabotage_send_spin() {
-    sed -i 's|Duration::from_millis(10);|Duration::from_micros(1);|' "$app"
-    grep -q 'Duration::from_micros(1);' "$app"
+    sed -i 's|Duration::from_millis(10);|Duration::from_micros(1);|' "$wait"
+    grep -q 'Duration::from_micros(1);' "$wait"
 }
 # 押したことを覚えていないキーの「離した」も、アプリへ渡す(配り先を見ない)。
 sabotage_release_leak() {

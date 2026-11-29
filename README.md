@@ -64,8 +64,8 @@ WAYLAND_DISPLAY=seinas-0-ime target/debug/kieli-wayland
 ```
 
 - 接続が切れたら(Seinas の緊急解除 Alt+Shift+F12、Seinas の終わり)、つなぎ直さずに終わります。起こし直すのは手で行います。
-- 終わりの値:2 は起動のオプションの誤り、10 はつなげない、11 は IME のための global が無い、12 はほかの IME がつないでいる(unavailable)、13 は接続が切れた、14 は続けられない誤り(プロトコルのエラー、keymap を扱えない、poll の誤り)、15 はコンポジタが要求を読まず、送り待ちの量が上限を越えた。
-- 送りが詰まったときの待ち方は、`--send-wait pollout`(既定。ソケットの POLLOUT を待つ。Linux 向け)と `--send-wait retry`(POLLOUT を使わず 10 ms ごとに送り直す。ZeikOS 向け)。送り待ちの量の上限は `--max-pending-bytes`(既定は 65536 バイト)。
+- 終わりの値:0 は SIGTERM・SIGINT で頼まれて終わった、2 は起動のオプションの誤り、10 はつなげない、11 は IME のための global が無い、12 はほかの IME がつないでいる(unavailable)、13 は接続が切れた、14 は続けられない誤り(プロトコルのエラー、keymap を扱えない、poll の誤り)、15 はコンポジタが要求を読まず、送り待ちの量が上限を越えた。
+- 送りが詰まったときの待ち方は、`--send-wait pollout`(ソケットの POLLOUT を待つ。Linux 向け)と `--send-wait retry`(POLLOUT を使わず 10 ms ごとに送り直す。ZeikOS 向け)。付けなければ POLLOUT を待ち、poll が POLLOUT を受け付けなければ(EINVAL)retry に切り替えます。送り待ちの量の上限は `--max-pending-bytes`(既定は 65536 バイト)。
 - 切り替えのキーの既定は、keymap が日本語の配列のときだけ(半角/全角・カタカナ/ひらがな・英数・無変換)です。us 配列などでは、`--switch-keys examples/kieli-wayland/switch-keys-us.conf` のように割り当てを渡します。
 - ログには、決まった文だけを出します(キーや文字は出しません)。
 

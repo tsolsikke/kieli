@@ -130,7 +130,8 @@ grab の `key` イベント(serial、時刻、evdev のキーの番号、押し�
 - EAGAIN・部分送信・EINTR・切断のどれでも、止まったり空回りしたりしないこと(2-1 と 2-5 のテストで確かめる。7)。
 - 値(2-3b で決めた形。2026-11-30):
   - 送り待ちの量は、最後に送り終えて(flush が成功して)から Kieli が出した要求の大きさの合計で見積もる(wayland-backend の送りのバッファは、クライアントの側では上限が無く、中の量を読めないため)。上限の既定は 64 KiB(virtual-keyboard の key の要求で約 3,300 個、人が打つ速さで約 160 秒ぶん)。越えたら `too many requests wait for the compositor; the compositor seems to be stuck` を出して、終わりの値 15 で終わる。`--max-pending-bytes` で変えられる。
-  - 待ち方は、起動の引数 `--send-wait pollout`(既定)と `--send-wait retry` で選ぶ。retry の試し直しの間隔は 10 ms(ZeikOS の時計の分解能に合わせた)。
+  - 待ち方は、起動の引数 `--send-wait pollout` と `--send-wait retry` で選ぶ。付けなければ POLLOUT を待ち、poll が POLLOUT を受け付けなければ retry に切り替える(8.3)。retry の試し直しの間隔は 10 ms(ZeikOS の時計の分解能に合わせた)。
+  - SIGTERM・SIGINT:処理の関数で atomic な印を立てるだけにし(SA_RESTART は付けない)、イベントループは回の初めと、poll が EINTR で戻ったときに印を見る。立っていれば `stopped by SIGTERM`(または `SIGINT`)を出して、終わりの値 0 で終わる。立っていなければ、poll をやり直す。限り:印を見てから poll に入るまでの短い間にシグナルが届くと、次に何か起きるまで終わらない(ppoll を使えば無くせるが、ZeikOS には ppoll が無い)。
   - 詰まったら `the compositor does not read the requests; waiting to send`、送り終えたら `the waiting requests were sent` を、1 回ずつ出す。
 - fd の付いた要求を、ライブラリが 1 回の sendmsg にまとめるかを、採る版(wayland-client 0.31.15 と wayland-backend 0.3.17 の予定)で確かめる。Seinas の側の調べでは、wayland-backend は溜まった fd をまとめて送る。まとめる場合は、fd の付いた要求を送ったら、すぐに flush する(8.2)。
 
@@ -318,7 +319,7 @@ WSL(Ubuntu 24.04.5)には、どれも入っていません(2026-11-04 に `apt-c
 | 2-1 | kieli-wayland の骨組みと、本物の Seinas への接続:IME のためのソケットへつなぎ、input method・grab・virtual-keyboard を作る。grab の keymap を写して virtual-keyboard へ渡す最小の部分(2.4)を入れる。キーは全部そのまま virtual-keyboard で戻す(変換しない)。`unavailable`・global が無いとき・切断で終わる。入力の中身をログに出さない決まりを入れる。イベントループ(2.5)。偽のコンポジタの最初の形。musl の静的ビルドと実行の確かめ | 本物:入れ子の Seinas とテスト用のアプリで、キーが変わらずに届く(C4 の押下と解放の組)。2 つ目の Kieli は `unavailable` で終わる。緊急解除で Kieli が終わり、次のキーが直接届く。偽:同じ流れと、切断で終わること。C14 の最初の形。musl のビルドと実行の記録 |
 | 2-2 | XKB:受け取った keymap の解釈、keysym から `Event` への対応(切り替えのキーの割り当てと、us 配列の設定の例)、キーの番号(+8)と modifiers、実行中の keymap の変更 | keysym から `Event` への対応のユニットテスト(jp106 と us の keymap の文字列から)。偽:keymap の変更で、XKB の状態と virtual-keyboard の keymap が替わる(C11 の偽の部分) |
 | 2-3 | kieli-core とつなぐ:activate・deactivate・done・content_type、未確定文字と確定の届け方(3.5)、入力欄の外の切り替えのキー(3.6)。本物のアプリへのひらがなの入力と、確定してから渡す順(9 の決定 8)の確かめ | 偽と本物:C1・C2・C3・C5・C6・C8・C12。本物のアプリ(6.1)での結果を残す。C8 の本物は、Seinas の側の口(10 の R1)ができてから |
-| 2-3b | 送りの詰まりの扱いと、押下と離しの配り先の記録を固める(2.2・2.5) | 偽:EAGAIN・部分送信・EINTR・切断で止まらず、空回りしない(C7 の一部)。送り待ちの上限を越えたら終わる。どの順で押して離しても、消費した押下の「離した」がアプリへ漏れない |
+| 2-3b | 送りの詰まりの扱いと、押下と離しの配り先の記録を固める(2.2・2.5)。SIGTERM・SIGINT で、きれいに終わる | 偽:EAGAIN・部分送信・EINTR・切断で止まらず、空回りしない(C7 の一部)。送り待ちの上限を越えたら終わる。どの順で押して離しても、消費した押下の「離した」がアプリへ漏れない(2-3b ではユニットテストまで。消費するキーが無いため、偽のコンポジタでのテストは、切り替えのキーを本当に消費する 2-3 で入れる。決定。2026-11-30)。EINTR でやり直す道と、POLLOUT の EINVAL での切り替えは、偽の poll のユニットテスト。本物のシグナルは、偽のコンポジタのテスト |
 | 2-4 | キーの繰り返し(3.7) | C9 |
 | 2-5 | 異常の形の仕上げ:切断・緊急解除・Seinas の再起動・送りの詰まり・壊れた keymap などで、決めた形で終わる。ログの決まりの確かめ | C7・C14 |
 | 2-6 | 受け入れの確かめ:Kieli・Seinas・アプリの版を固め、本物の Seinas での自動の確かめの結果(版つき)と、手順書での確かめ(C13)と、遅れの測定(C10)を残す。第 2 段階の確かめの表(`docs/stage1-acceptance.md` と同じ形) | C1〜C15 の全部と、全体の表 |
@@ -352,7 +353,8 @@ WSL(Ubuntu 24.04.5)には、どれも入っていません(2026-11-04 に `apt-c
 - 当たる所:kieli-wayland のイベントループ(2.5)。待つものは、Wayland のソケットと、キーの繰り返しの締切の 2 つ。
 - 避け方(9 の決定 1):
   - ソケットはふだん POLLIN だけで待つ。キーの繰り返しは、timerfd を使わず、poll の timeout で待つ(fd は 1 本で済む。ZeikOS の timerfd はシステム全体で 8 個まで [zreq])。
-  - 送り残しがあるときだけ、Linux では POLLOUT も待つ。ZeikOS では POLLOUT を使わず、期限つきの poll で flush を試し直し、送り待ちの量に上限を付ける。ZeikOS 向けの切り替えは、ZeikOS の段で入れる(第 2 段階は Linux 向けの作り)。
+  - 送り残しがあるときだけ、Linux では POLLOUT も待つ。ZeikOS では POLLOUT を使わず、期限つきの poll で flush を試し直し、送り待ちの量に上限を付ける。
+  - ZeikOS 向けの既定の決め方(決定。2026-11-30。案 B):`--send-wait` を明示しないときに限り、POLLOUT を付けた poll が EINVAL を返したら、`poll does not take POLLOUT on the socket; …` の行を 1 回出して retry へ切り替える。切り替えは 1 度だけで、その後は戻さない。`--send-wait pollout` を明示したときは切り替えず、`poll failed` を出して終わる(終わりの値 14)。理由:起動の仕組みが `--send-wait retry` を付け忘れても、ZeikOS の上で止まらないようにするため。POLLOUT を付けていない poll の EINVAL は、切り替えの理由にしない。
   - wayland-client の `blocking_dispatch` など、中で poll を呼ぶものは使わない。
 
 ### 8.4 そのほか
@@ -477,3 +479,4 @@ Seinas のリポジトリには書きません。起票はレビューの側が�
 - タスクバーへの入力モードの表示(K8。Seinas の ADR 0004 の 1.13 と 3 の Q6)。
 - 設定のファイル(切り替えのキーの変え方など)。
 - ZeikOS の上で動かす段の作り(8 は注意だけ)。
+- 偽のコンポジタのソケットのパスの長さ:ソケットは `CARGO_TARGET_TMPDIR` の下に置くので、target のディレクトリのパスが長いと、Unix のソケットのパスの上限(108 バイト)を越えて、テストの bind が落ちる。手元のふだんの target と CI のパスでは当たらないので、今は直さない(2026-11-30)。

@@ -14,6 +14,8 @@ wayland-backend.workspace = true
 wayland-protocols-misc = { workspace = true, features = ["client"] }
 xkbcommon.workspace = true
 rustix.workspace = true
+# SIGTERM・SIGINT の処理の関数を入れるため(sigaction)。Cargo.lock に既にある版(xkbcommon の依存)を使う。
+libc.workspace = true
 
 [dev-dependencies]
 wayland-server.workspace = true

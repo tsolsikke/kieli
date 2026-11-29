@@ -176,3 +176,28 @@ fn the_us_example_gives_a_switch_key() {
         "{stderr}"
     );
 }
+
+/// 本物のシグナルを送り、決めた行と終わりの値(0)で終わることを確かめる。
+fn stop_with(name: &str, signal: libc::c_int, line: &str) {
+    let config = Config::ime_socket();
+    let keymap = config.keymap.clone();
+    let fake = Fake::start(name, config);
+    let kieli = fake.spawn_kieli(&[]);
+    ready(&fake, &keymap);
+    // SAFETY: 自分が起こした子のプロセスの pid へ、シグナルを送るだけ。
+    assert_eq!(unsafe { libc::kill(kieli.pid() as libc::pid_t, signal) }, 0);
+    let (code, stderr) = wait_exit(kieli);
+    assert_eq!(code, Some(0), "{stderr}");
+    assert!(stderr.contains(line), "{stderr}");
+    assert_only_known_messages(&stderr);
+}
+
+#[test]
+fn sigterm_ends_the_ime_cleanly() {
+    stop_with("sigterm", libc::SIGTERM, "stopped by SIGTERM");
+}
+
+#[test]
+fn sigint_ends_the_ime_cleanly() {
+    stop_with("sigint", libc::SIGINT, "stopped by SIGINT");
+}

@@ -6,9 +6,8 @@
 
 use std::io;
 use std::os::fd::{AsFd, OwnedFd};
-use std::time::Duration;
 
-use rustix::event::{PollFd, PollFlags};
+use rustix::event::PollFlags;
 use wayland_client::backend::WaylandError;
 use wayland_client::protocol::wl_callback::{self, WlCallback};
 use wayland_client::protocol::wl_keyboard::{KeyState, KeymapFormat};
@@ -30,7 +29,9 @@ use crate::keymap::{Keyboard, KeymapError};
 use crate::log::{Message, log, log_io};
 use crate::memfd;
 use crate::routes::{KeyRoutes, Route};
+use crate::signals::{self, StopSignal};
 use crate::switch::SwitchKeys;
+use crate::wait::{self, SystemPoller, Waited, Waiting};
 
 /// 送り待ちの量の上限の既定値(バイト。最後に送り終えてから、Kieli が出した要求の大きさの合計)。
 ///
@@ -38,25 +39,16 @@ use crate::switch::SwitchKeys;
 /// 約 160 秒ぶん。ここまでコンポジタが読まなければ、止まっていると見なして終わる。
 pub const DEFAULT_MAX_PENDING_BYTES: usize = 64 * 1024;
 
-/// POLLOUT を使わないときに、flush を試し直す間隔の既定値。ZeikOS の時計の分解能(10 ms)に合わせた。
-pub const DEFAULT_RETRY_INTERVAL: Duration = Duration::from_millis(10);
-
-/// 送り残しがあるときの待ち方(`docs/stage2-design.md` の 2.5)。
-#[derive(Debug, Clone, Copy, PartialEq, Eq)]
-pub enum SendWait {
-    /// ソケットの POLLOUT も待つ(Linux の既定)。
-    PollOut,
-    /// POLLOUT を使わず、期限つきの poll の後に flush を試し直す(ZeikOS では、ソケットの POLLOUT が EINVAL になる)。
-    Retry(Duration),
-}
+pub use crate::wait::{DEFAULT_RETRY_INTERVAL, SendWait};
 
 /// 起動のときの設定。
 #[derive(Debug, Clone)]
 pub struct Options {
     /// 切り替えのキーの割り当て。`None` なら、受け取った keymap に合わせた既定([`SwitchKeys::default_for`])。
     pub switch_keys: Option<SwitchKeys>,
-    /// 送り残しがあるときの待ち方。
-    pub send_wait: SendWait,
+    /// 送り残しがあるときの待ち方。`None` なら、POLLOUT を待ち、poll が POLLOUT を受け付けなければ(EINVAL)、
+    /// 1 度だけ retry へ切り替える(`docs/stage2-design.md` の 8.3)。
+    pub send_wait: Option<SendWait>,
     /// 送り待ちの量の上限(バイト)。
     pub max_pending_bytes: usize,
 }
@@ -65,7 +57,7 @@ impl Default for Options {
     fn default() -> Self {
         Self {
             switch_keys: None,
-            send_wait: SendWait::PollOut,
+            send_wait: None,
             max_pending_bytes: DEFAULT_MAX_PENDING_BYTES,
         }
     }
@@ -86,6 +78,10 @@ pub fn run(options: Options) -> Exit {
         }
     };
     log(Message::Connected);
+    if let Err(error) = signals::install() {
+        log_io(Message::SignalsNotInstalled, &error);
+        return Exit::Failure;
+    }
     let mut queue = connection.new_event_queue();
     let handle = queue.handle();
     let display = connection.display();
@@ -116,6 +112,8 @@ struct State {
     pending_bytes: usize,
     /// 送りが詰まっている(flush が「今は送れない」を返した)。
     stalled: bool,
+    /// 今の待ち方。
+    waiting: Waiting,
     /// 受けた done の数(commit の serial)。
     done_count: u32,
     /// grab の repeat_info(1 秒あたりの回数、始めるまでのミリ秒)。繰り返しは 2-4 で入れる。
@@ -124,6 +122,10 @@ struct State {
 
 impl State {
     fn new(options: Options) -> Self {
+        let waiting = Waiting {
+            mode: options.send_wait.unwrap_or(SendWait::PollOut),
+            explicit: options.send_wait.is_some(),
+        };
         Self {
             options,
             exit: None,
@@ -138,6 +140,7 @@ impl State {
             routes: KeyRoutes::default(),
             pending_bytes: 0,
             stalled: false,
+            waiting,
             done_count: 0,
             repeat_info: None,
         }
@@ -318,10 +321,14 @@ impl State {
 ///
 /// - 送り残しが無いときは、ソケットの POLLIN だけを、期限なしで待つ。
 /// - 送り残しがあるときは、[`SendWait::PollOut`] なら POLLOUT も待ち、[`SendWait::Retry`] なら期限つきで
-///   POLLIN だけを待って、起きるたびに flush を試し直す。
-/// - poll が EINTR を返したら、そのまま次の回へ進む(flush と dispatch もやり直す)。
+///   POLLIN だけを待って、起きるたびに flush を試し直す(待ち方の決まりは [`wait::wait`])。
+/// - SIGTERM・SIGINT が届いたら、回の初めか、poll が EINTR で戻ったときに気づいて、終わる。
 fn event_loop(connection: &Connection, queue: &mut EventQueue<State>, state: &mut State) -> Exit {
+    let mut poller = SystemPoller;
     loop {
+        if let Some(signal) = signals::received() {
+            return stopped(signal);
+        }
         if let Err(error) = queue.dispatch_pending(state) {
             return dispatch_failed(error);
         }
@@ -337,21 +344,16 @@ fn event_loop(connection: &Connection, queue: &mut EventQueue<State>, state: &mu
         let Some(guard) = queue.prepare_read() else {
             continue;
         };
-        let (flags, timeout) = match (sent, state.options.send_wait) {
-            (true, _) => (PollFlags::IN, None),
-            (false, SendWait::PollOut) => (PollFlags::IN | PollFlags::OUT, None),
-            (false, SendWait::Retry(interval)) => (PollFlags::IN, Some(timespec(interval))),
-        };
-        let ready = {
+        let waited = {
             let fd = guard.connection_fd();
-            let mut fds = [PollFd::new(&fd, flags)];
-            match rustix::event::poll(&mut fds, timeout.as_ref()) {
-                Ok(_) => fds[0].revents(),
-                Err(rustix::io::Errno::INTR) => continue,
-                Err(error) => {
-                    log_io(Message::PollFailed, &error.into());
-                    return Exit::Failure;
-                }
+            wait::wait(&mut poller, fd, sent, &mut state.waiting, signals::received)
+        };
+        let ready = match waited {
+            Waited::Ready(ready) => ready,
+            Waited::Stop(signal) => return stopped(signal),
+            Waited::Failed(error) => {
+                log_io(Message::PollFailed, &error.into());
+                return Exit::Failure;
             }
         };
         if ready.intersects(PollFlags::IN | PollFlags::HUP | PollFlags::ERR) {
@@ -364,11 +366,13 @@ fn event_loop(connection: &Connection, queue: &mut EventQueue<State>, state: &mu
     }
 }
 
-fn timespec(duration: Duration) -> rustix::event::Timespec {
-    rustix::event::Timespec {
-        tv_sec: duration.as_secs() as _,
-        tv_nsec: duration.subsec_nanos() as _,
-    }
+/// シグナルで終わる。未確定文字は持ち越さない(今は未確定文字が無い)。
+fn stopped(signal: StopSignal) -> Exit {
+    log(match signal {
+        StopSignal::Term => Message::StoppedBySigterm,
+        StopSignal::Int => Message::StoppedBySigint,
+    });
+    Exit::Stopped
 }
 
 fn dispatch_failed(error: DispatchError) -> Exit {

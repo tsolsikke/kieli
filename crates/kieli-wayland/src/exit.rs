@@ -3,6 +3,8 @@
 /// kieli-wayland の終わりの値。
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum Exit {
+    /// SIGTERM・SIGINT で、頼まれて終わった。
+    Stopped = 0,
     /// 起動のオプションの誤り。
     Usage = 2,
     /// コンポジタにつなげない。
