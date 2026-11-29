@@ -121,7 +121,7 @@ def main():
     bins = seinas_dir / "target/debug"
     fonts = seinas_dir / "target/fonts"
 
-    work = ROOT / "target/real-seinas" / time.strftime("%Y%m%d-%H%M%S")
+    work = ROOT / "target/real-seinas" / f"{time.strftime('%Y%m%d-%H%M%S')}-{os.getpid()}"
     work.mkdir(parents=True)
     print(f"kieli: {git_head(ROOT)}(作業ツリーの変更は {'あり' if dirty(ROOT) else 'なし'})、kieli-wayland: {kieli}")
     print(f"seinas: {git_head(seinas_dir)}({seinas_dir})")
