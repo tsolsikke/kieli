@@ -45,6 +45,8 @@ pub struct Ime {
     pending_content: Option<(u32, u32)>,
     /// 受けた done の数。
     done_count: u32,
+    /// 最後の [`Ime::key_press`] で、kieli-core が返した結果の種類(入力欄の外なら `None`)。
+    last_kind: Option<OutcomeKind>,
 }
 
 impl Default for Ime {
@@ -62,6 +64,7 @@ impl Ime {
             pending_activation: None,
             pending_content: None,
             done_count: 0,
+            last_kind: None,
         }
     }
 
@@ -73,6 +76,12 @@ impl Ime {
     /// 入力文脈がアクティブか。
     pub fn is_active(&self) -> bool {
         self.session.is_some()
+    }
+
+    /// 最後の [`Ime::key_press`] で、kieli-core が返した結果の種類(入力欄の外のキーなら `None`)。
+    /// キーの繰り返しの「後の判定」に使う(`docs/stage2-design.md` の 3.7)。
+    pub fn last_kind(&self) -> Option<OutcomeKind> {
+        self.last_kind
     }
 
     /// 受けた done の数。
@@ -157,6 +166,7 @@ impl Ime {
 
     /// 押したキーを扱い、配り先と送る要求を返す。`event` が `None` なのは、修飾キーだけのとき。
     pub fn key_press(&mut self, event: Option<Event>) -> (Route, Vec<Request>) {
+        self.last_kind = None;
         let Some(event) = event else {
             return (Route::Application, vec![Request::ForwardKey]);
         };
@@ -176,6 +186,7 @@ impl Ime {
         };
         let outcome = session.handle(event);
         self.mode = session.mode();
+        self.last_kind = Some(outcome.kind);
         let requests = requests_for(&outcome, self.done_count);
         let route = if outcome.consumed {
             Route::Consumed

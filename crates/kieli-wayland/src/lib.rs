@@ -9,6 +9,7 @@ pub mod ime;
 pub mod keymap;
 pub mod log;
 pub mod memfd;
+pub mod repeat;
 pub mod routes;
 pub mod signals;
 pub mod switch;
