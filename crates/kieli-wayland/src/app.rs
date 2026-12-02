@@ -1,6 +1,8 @@
 //! コンポジタにつなぎ、input method・keyboard の grab・virtual-keyboard を扱う(`docs/stage2-design.md` の 2)。
 //!
-//! 今(第 2 段階の 2-1・2-2・2-3b)は、変換をせず、grab で受けたキーを全部そのまま virtual-keyboard でアプリへ戻す。
+//! grab で受けたキーを keymap で kieli-core の Event にし、入力文脈がアクティブなら kieli-core で変換して、
+//! 未確定文字と確定を input-method の要求で送る。消費しなかったキーは、virtual-keyboard でアプリへ戻す
+//! (入力文脈と kieli-core のつなぎは [`crate::ime`])。
 //! keymap は xkbcommon で解釈し、届いたバイト列を自分の memfd に写して virtual-keyboard へ渡す。
 //! 送りが詰まったときの扱い(2.5)と、押下と離しの配り先の記録(2.2)を持つ。
 
@@ -25,6 +27,7 @@ use wayland_protocols_misc::zwp_virtual_keyboard_v1::client::zwp_virtual_keyboar
 use wayland_protocols_misc::zwp_virtual_keyboard_v1::client::zwp_virtual_keyboard_v1::ZwpVirtualKeyboardV1;
 
 use crate::exit::Exit;
+use crate::ime::{Ime, Request};
 use crate::keymap::{Keyboard, KeymapError};
 use crate::log::{Message, log, log_io};
 use crate::memfd;
@@ -67,6 +70,12 @@ impl Default for Options {
 const KEY_REQUEST_BYTES: usize = 8 + 3 * 4;
 const MODIFIERS_REQUEST_BYTES: usize = 8 + 4 * 4;
 const KEYMAP_REQUEST_BYTES: usize = 8 + 2 * 4;
+const COMMIT_REQUEST_BYTES: usize = 8 + 4;
+
+/// 文字列を 1 つ持つ要求の大きさ(長さの 4 バイトと、終わりの NUL を含めて 4 バイトにそろえた文字列)。
+fn string_request_bytes(text: &str, other_args: usize) -> usize {
+    8 + 4 + (text.len() + 1).div_ceil(4) * 4 + other_args * 4
+}
 
 /// `WAYLAND_DISPLAY` のコンポジタにつないで、終わるまで動く。
 pub fn run(options: Options) -> Exit {
@@ -114,8 +123,8 @@ struct State {
     stalled: bool,
     /// 今の待ち方。
     waiting: Waiting,
-    /// 受けた done の数(commit の serial)。
-    done_count: u32,
+    /// 入力文脈と、seat の入力モード(done の数も持つ)。
+    ime: Ime,
     /// grab の repeat_info(1 秒あたりの回数、始めるまでのミリ秒)。繰り返しは 2-4 で入れる。
     repeat_info: Option<(i32, i32)>,
 }
@@ -141,7 +150,7 @@ impl State {
             pending_bytes: 0,
             stalled: false,
             waiting,
-            done_count: 0,
+            ime: Ime::new(),
             repeat_info: None,
         }
     }
@@ -248,16 +257,24 @@ impl State {
         }
     }
 
-    /// grab でキーが届いた。今は全部そのまま virtual-keyboard で戻す(配り先はいつもアプリ)。
+    /// grab でキーが届いた。押下は kieli-core へ渡し、消費しなかったものを virtual-keyboard で戻す。
+    /// 離したことは、押したときと同じ先へ配る。
     fn on_key(&mut self, time: u32, key: u32, state: WEnum<KeyState>) {
         let Some(virtual_keyboard) = self.virtual_keyboard.clone() else {
             return;
         };
         match state {
             WEnum::Value(KeyState::Pressed) => {
-                self.routes.press(key, Route::Application);
-                virtual_keyboard.key(time, key, KeyState::Pressed.into());
-                self.queued(KEY_REQUEST_BYTES);
+                let event = self
+                    .keyboard
+                    .as_ref()
+                    .and_then(|keyboard| keyboard.translate(key, &self.switch_keys));
+                let (route, requests) = self.ime.key_press(event);
+                self.routes.press(key, route);
+                self.send(&requests, |this| {
+                    virtual_keyboard.key(time, key, KeyState::Pressed.into());
+                    this.queued(KEY_REQUEST_BYTES);
+                });
             }
             WEnum::Value(KeyState::Released) => match self.routes.release(key) {
                 Some(Route::Application) => {
@@ -268,6 +285,35 @@ impl State {
                 Some(Route::Consumed) | None => {}
             },
             _ => {}
+        }
+    }
+
+    /// 要求を、並んだ順に送る。[`Request::ForwardKey`] では `forward` を呼ぶ。
+    fn send(&mut self, requests: &[Request], mut forward: impl FnMut(&mut Self)) {
+        for request in requests {
+            match request {
+                Request::CommitString(text) => {
+                    if let Some(input_method) = &self.input_method {
+                        input_method.commit_string(text.clone());
+                    }
+                    self.queued(string_request_bytes(text, 0));
+                }
+                Request::SetPreedit(text) => {
+                    if let Some(input_method) = &self.input_method {
+                        // カーソルは未確定文字の終わり(UTF-8 のバイト。上限が 1,024 バイトなので i32 に収まる)。
+                        let end = text.len() as i32;
+                        input_method.set_preedit_string(text.clone(), end, end);
+                    }
+                    self.queued(string_request_bytes(text, 2));
+                }
+                Request::Commit(serial) => {
+                    if let Some(input_method) = &self.input_method {
+                        input_method.commit(*serial);
+                    }
+                    self.queued(COMMIT_REQUEST_BYTES);
+                }
+                Request::ForwardKey => forward(self),
+            }
         }
     }
 
@@ -456,10 +502,16 @@ impl Dispatch<ZwpInputMethodV2, ()> for State {
                 log(Message::Unavailable);
                 state.finish(Exit::Unavailable);
             }
-            zwp_input_method_v2::Event::Done => {
-                state.done_count = state.done_count.wrapping_add(1);
+            zwp_input_method_v2::Event::Activate => state.ime.activate(),
+            zwp_input_method_v2::Event::Deactivate => state.ime.deactivate(),
+            zwp_input_method_v2::Event::ContentType { hint, purpose } => {
+                state.ime.content_type(u32::from(hint), u32::from(purpose));
             }
-            // activate・deactivate・surrounding_text・content_type などは、2-3 で扱う。
+            zwp_input_method_v2::Event::Done => {
+                let requests = state.ime.done();
+                state.send(&requests, |_| {});
+            }
+            // surrounding_text・text_change_cause は、今は使わない。
             _ => {}
         }
     }

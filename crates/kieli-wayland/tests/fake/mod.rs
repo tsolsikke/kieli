@@ -84,6 +84,14 @@ pub enum Order {
     Taps(u32, usize),
     /// true の間、クライアントから届く要求を読まない(kieli-wayland の送りを詰まらせる)。false で読み直す。
     Stall(bool),
+    /// input method へ activate を送る(done は別に送る)。
+    Activate,
+    /// input method へ deactivate を送る(done は別に送る)。
+    Deactivate,
+    /// input method へ content_type(hint、purpose)を送る(done は別に送る)。
+    ContentType(u32, u32),
+    /// input method へ done を送る。
+    Done,
 }
 
 /// kieli-wayland から届いたもの。
@@ -101,6 +109,12 @@ pub enum Seen {
     VirtualKey(u32, u32),
     /// virtual-keyboard の modifiers。
     VirtualModifiers(u32, u32, u32, u32),
+    /// input method の commit_string。
+    CommitString(String),
+    /// input method の set_preedit_string(文字、cursor_begin、cursor_end)。
+    Preedit(String, i32, i32),
+    /// input method の commit(serial)。
+    Commit(u32),
 }
 
 /// 動いている偽のコンポジタ。
@@ -294,6 +308,7 @@ struct State {
     config: Config,
     seen: Sender<Seen>,
     grab: Option<ZwpInputMethodKeyboardGrabV2>,
+    input_method: Option<ZwpInputMethodV2>,
     serial: u32,
 }
 
@@ -340,6 +355,7 @@ fn serve(
         config,
         seen,
         grab: None,
+        input_method: None,
         serial: 0,
     };
     let mut clients: Vec<Client> = Vec::new();
@@ -399,6 +415,30 @@ fn serve(
                     }
                 }
                 Order::Stall(on) => stalled = on,
+                Order::Activate => {
+                    if let Some(input_method) = &state.input_method {
+                        input_method.activate();
+                    }
+                }
+                Order::Deactivate => {
+                    if let Some(input_method) = &state.input_method {
+                        input_method.deactivate();
+                    }
+                }
+                Order::ContentType(hint, purpose) => {
+                    if let Some(input_method) = &state.input_method {
+                        // hint と purpose の型(text-input-v3 の enum)は、数から作る。
+                        input_method.content_type(
+                            hint.try_into().expect("content_hint"),
+                            purpose.try_into().expect("content_purpose"),
+                        );
+                    }
+                }
+                Order::Done => {
+                    if let Some(input_method) = &state.input_method {
+                        input_method.done();
+                    }
+                }
             }
         }
         if !stalled {
@@ -485,6 +525,8 @@ impl Dispatch<ZwpInputMethodManagerV2, ()> for State {
             state.record(Seen::InputMethod);
             if state.config.refuse {
                 input_method.unavailable();
+            } else {
+                state.input_method = Some(input_method);
             }
         }
     }
@@ -500,16 +542,28 @@ impl Dispatch<ZwpInputMethodV2, ()> for State {
         _: &DisplayHandle,
         data_init: &mut DataInit<'_, Self>,
     ) {
-        if let zwp_input_method_v2::Request::GrabKeyboard { keyboard } = request {
-            let grab = data_init.init(keyboard, ());
-            state.record(Seen::Grab);
-            // 断った IME の grab には、何も送らない(Seinas も、断った IME の要求を捨てる)。
-            if !state.config.refuse {
-                let bytes = state.config.keymap.clone();
-                state.send_keymap(&grab, &bytes);
-                grab.repeat_info(25, 600);
-                state.grab = Some(grab);
+        match request {
+            zwp_input_method_v2::Request::GrabKeyboard { keyboard } => {
+                let grab = data_init.init(keyboard, ());
+                state.record(Seen::Grab);
+                // 断った IME の grab には、何も送らない(Seinas も、断った IME の要求を捨てる)。
+                if !state.config.refuse {
+                    let bytes = state.config.keymap.clone();
+                    state.send_keymap(&grab, &bytes);
+                    grab.repeat_info(25, 600);
+                    state.grab = Some(grab);
+                }
             }
+            zwp_input_method_v2::Request::CommitString { text } => {
+                state.record(Seen::CommitString(text));
+            }
+            zwp_input_method_v2::Request::SetPreeditString {
+                text,
+                cursor_begin,
+                cursor_end,
+            } => state.record(Seen::Preedit(text, cursor_begin, cursor_end)),
+            zwp_input_method_v2::Request::Commit { serial } => state.record(Seen::Commit(serial)),
+            _ => {}
         }
     }
 }

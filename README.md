@@ -4,7 +4,7 @@ Kieli は、Rust で作る日本語 IME です。既存の IME(Anthy など)の�
 
 ## 今の段階
 
-第 1 段階(kieli-core と kieli-cli)ができ、第 2 段階(kieli-wayland と Seinas との統合)の途中です。kieli-core で、ローマ字からひらがなへの変換と、編集・確定・取消が動きます(かな漢字変換はまだ無い)。kieli-cli で、1 行ずつ読む形で試せます。kieli-wayland は、今は Seinas に IME としてつなぎ、キーを変換せずにそのままアプリへ戻します(第 2 段階の 2-1・2-2)。設計は `docs/design.md`(第 1 段階)と `docs/stage2-design.md`(第 2 段階)にあります。
+第 1 段階(kieli-core と kieli-cli)ができ、第 2 段階(kieli-wayland と Seinas との統合)の途中です。kieli-core で、ローマ字からひらがなへの変換と、編集・確定・取消が動きます(かな漢字変換はまだ無い)。kieli-cli で、1 行ずつ読む形で試せます。kieli-wayland は、Seinas に IME としてつなぎ、入力欄ではローマ字をひらがなにして、未確定文字と確定をアプリへ送ります(第 2 段階の 2-3。かな漢字変換と、キーの繰り返しはまだ無い)。設計は `docs/design.md`(第 1 段階)と `docs/stage2-design.md`(第 2 段階)にあります。
 
 | 段階 | 内容 | 判定 |
 | --- | --- | --- |
