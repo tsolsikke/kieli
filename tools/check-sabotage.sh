@@ -101,6 +101,11 @@ sabotage_send_spin() {
     sed -i 's|Duration::from_millis(10);|Duration::from_micros(1);|' "$wait"
     grep -q 'Duration::from_micros(1);' "$wait"
 }
+# キーの繰り返しで、Event を作り直さず、押したときの Event のまま繰り返す(決定 9 の案 Y の前の形)。
+sabotage_repeat_stale() {
+    sed -i 's|self.keyboard.as_ref()?.translate(key, &self.switch_keys)$|self.repeater.pressed_event().filter(\|_\| key > 0)|' "$app"
+    grep -q 'self.repeater.pressed_event().filter' "$app"
+}
 # 押したことを覚えていないキーの「離した」も、アプリへ渡す(配り先を見ない)。
 sabotage_release_leak() {
     sed -i 's|self.pressed.remove(&key)$|self.pressed.remove(\&key).or(Some(Route::Application))|' crates/kieli-wayland/src/routes.rs
@@ -119,6 +124,7 @@ try send_limit "test"
 try send_hang "test"
 try send_spin "test"
 try release_leak "test"
+try repeat_stale "test"
 export KIELI_NO_STD_TARGET=no-such-target-none
 try target_missing "no_std"
 unset KIELI_NO_STD_TARGET

@@ -55,6 +55,8 @@ pub struct Config {
     pub refuse: bool,
     /// grab へ送る keymap(終わりの NUL を含むバイト列)。
     pub keymap: Vec<u8>,
+    /// grab へ送る repeat_info(1 秒あたりの回数、始めるまでのミリ秒)。
+    pub repeat: (i32, i32),
 }
 
 impl Config {
@@ -65,6 +67,7 @@ impl Config {
             virtual_keyboard: true,
             refuse: false,
             keymap: keymap_bytes("jp106", "jp"),
+            repeat: (25, 600),
         }
     }
 }
@@ -162,6 +165,11 @@ impl Fake {
             Err(RecvTimeoutError::Timeout) => panic!("kieli-wayland から何も届かない"),
             Err(RecvTimeoutError::Disconnected) => panic!("偽のコンポジタが止まった"),
         }
+    }
+
+    /// `duration` の間に届いたものを返す(届かなければ `None`)。
+    pub fn next_within(&self, duration: Duration) -> Option<Seen> {
+        self.seen.recv_timeout(duration).ok()
     }
 
     /// 少し待っても、何も届かないことを確かめる。
@@ -550,7 +558,8 @@ impl Dispatch<ZwpInputMethodV2, ()> for State {
                 if !state.config.refuse {
                     let bytes = state.config.keymap.clone();
                     state.send_keymap(&grab, &bytes);
-                    grab.repeat_info(25, 600);
+                    let (rate, delay) = state.config.repeat;
+                    grab.repeat_info(rate, delay);
                     state.grab = Some(grab);
                 }
             }

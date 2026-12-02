@@ -74,7 +74,8 @@ pub enum Waited {
     Failed(Errno),
 }
 
-/// 1 回待つ。`sent` は、送り残しが無いか。`stop` は、終わるように頼むシグナルが届いたかを返す。
+/// 1 回待つ。`sent` は、送り残しが無いか。`deadline` は、ほかに待つ期限(キーの繰り返しの次の締切までの時間)。
+/// `stop` は、終わるように頼むシグナルが届いたかを返す。
 ///
 /// - EINTR:シグナルが届いていれば [`Waited::Stop`]。届いていなければ、poll をやり直す。
 /// - POLLOUT を付けた poll の EINVAL:待ち方を明示していなければ、行を 1 回出して retry へ切り替え、やり直す
@@ -84,6 +85,7 @@ pub fn wait(
     fd: BorrowedFd<'_>,
     sent: bool,
     waiting: &mut Waiting,
+    deadline: Option<Duration>,
     stop: impl Fn() -> Option<StopSignal>,
 ) -> Waited {
     loop {
@@ -94,6 +96,10 @@ pub fn wait(
             (true, _) => (PollFlags::IN, None),
             (false, SendWait::PollOut) => (PollFlags::IN | PollFlags::OUT, None),
             (false, SendWait::Retry(interval)) => (PollFlags::IN, Some(interval)),
+        };
+        let timeout = match (timeout, deadline) {
+            (Some(a), Some(b)) => Some(a.min(b)),
+            (a, b) => a.or(b),
         };
         match poller.poll(fd, flags, timeout) {
             Ok(ready) => return Waited::Ready(ready),
@@ -159,7 +165,7 @@ mod tests {
         let mut poller =
             FakePoller::new(vec![Err(Errno::INTR), Err(Errno::INTR), Ok(PollFlags::IN)]);
         let mut waiting = implicit();
-        let waited = wait(&mut poller, file.as_fd(), true, &mut waiting, || None);
+        let waited = wait(&mut poller, file.as_fd(), true, &mut waiting, None, || None);
         assert_eq!(waited, Waited::Ready(PollFlags::IN));
         assert_eq!(poller.calls.len(), 3);
     }
@@ -170,7 +176,7 @@ mod tests {
         let mut poller = FakePoller::new(vec![Err(Errno::INTR)]);
         let mut waiting = implicit();
         let received = Cell::new(None);
-        let waited = wait(&mut poller, file.as_fd(), true, &mut waiting, || {
+        let waited = wait(&mut poller, file.as_fd(), true, &mut waiting, None, || {
             // poll の途中でシグナルが届いた形:1 回目の poll の後から、印が立っている。
             let now = received.get();
             received.set(Some(StopSignal::Term));
@@ -185,7 +191,7 @@ mod tests {
         let file = fd();
         let mut poller = FakePoller::new(vec![]);
         let mut waiting = implicit();
-        let waited = wait(&mut poller, file.as_fd(), true, &mut waiting, || {
+        let waited = wait(&mut poller, file.as_fd(), true, &mut waiting, None, || {
             Some(StopSignal::Int)
         });
         assert_eq!(waited, Waited::Stop(StopSignal::Int));
@@ -197,7 +203,9 @@ mod tests {
         let file = fd();
         let mut poller = FakePoller::new(vec![Err(Errno::INVAL), Ok(PollFlags::empty())]);
         let mut waiting = implicit();
-        let waited = wait(&mut poller, file.as_fd(), false, &mut waiting, || None);
+        let waited = wait(&mut poller, file.as_fd(), false, &mut waiting, None, || {
+            None
+        });
         assert_eq!(waited, Waited::Ready(PollFlags::empty()));
         assert_eq!(waiting.mode, SendWait::Retry(DEFAULT_RETRY_INTERVAL));
         assert_eq!(
@@ -209,10 +217,43 @@ mod tests {
         );
         // 切り替えた後は、POLLOUT を使わない(戻らない)。
         let mut poller = FakePoller::new(vec![Ok(PollFlags::empty())]);
-        wait(&mut poller, file.as_fd(), false, &mut waiting, || None);
+        wait(&mut poller, file.as_fd(), false, &mut waiting, None, || {
+            None
+        });
         assert_eq!(
             poller.calls,
             [(PollFlags::IN, Some(DEFAULT_RETRY_INTERVAL))]
+        );
+    }
+
+    #[test]
+    fn the_earlier_of_the_retry_and_the_repeat_deadline_is_used() {
+        let file = fd();
+        let mut waiting = Waiting {
+            mode: SendWait::Retry(DEFAULT_RETRY_INTERVAL),
+            explicit: true,
+        };
+        let short = Duration::from_millis(3);
+        let mut poller = FakePoller::new(vec![Ok(PollFlags::empty()), Ok(PollFlags::empty())]);
+        wait(
+            &mut poller,
+            file.as_fd(),
+            false,
+            &mut waiting,
+            Some(short),
+            || None,
+        );
+        wait(
+            &mut poller,
+            file.as_fd(),
+            true,
+            &mut waiting,
+            Some(short),
+            || None,
+        );
+        assert_eq!(
+            poller.calls,
+            [(PollFlags::IN, Some(short)), (PollFlags::IN, Some(short))]
         );
     }
 
@@ -224,7 +265,9 @@ mod tests {
             mode: SendWait::PollOut,
             explicit: true,
         };
-        let waited = wait(&mut poller, file.as_fd(), false, &mut waiting, || None);
+        let waited = wait(&mut poller, file.as_fd(), false, &mut waiting, None, || {
+            None
+        });
         assert_eq!(waited, Waited::Failed(Errno::INVAL));
         assert_eq!(waiting.mode, SendWait::PollOut);
     }
@@ -235,7 +278,7 @@ mod tests {
         let file = fd();
         let mut poller = FakePoller::new(vec![Err(Errno::INVAL)]);
         let mut waiting = implicit();
-        let waited = wait(&mut poller, file.as_fd(), true, &mut waiting, || None);
+        let waited = wait(&mut poller, file.as_fd(), true, &mut waiting, None, || None);
         assert_eq!(waited, Waited::Failed(Errno::INVAL));
         assert_eq!(waiting.mode, SendWait::PollOut);
     }

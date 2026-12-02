@@ -8,6 +8,9 @@
 
 use std::io;
 use std::os::fd::{AsFd, OwnedFd};
+use std::time::Instant;
+
+use kieli_core::{Event, OutcomeKind};
 
 use rustix::event::PollFlags;
 use wayland_client::backend::WaylandError;
@@ -31,6 +34,7 @@ use crate::ime::{Ime, Request};
 use crate::keymap::{Keyboard, KeymapError};
 use crate::log::{Message, log, log_io};
 use crate::memfd;
+use crate::repeat::{self, RepeatInfo, Repeater};
 use crate::routes::{KeyRoutes, Route};
 use crate::signals::{self, StopSignal};
 use crate::switch::SwitchKeys;
@@ -125,8 +129,8 @@ struct State {
     waiting: Waiting,
     /// 入力文脈と、seat の入力モード(done の数も持つ)。
     ime: Ime,
-    /// grab の repeat_info(1 秒あたりの回数、始めるまでのミリ秒)。繰り返しは 2-4 で入れる。
-    repeat_info: Option<(i32, i32)>,
+    /// IME が消費したキーの繰り返し。
+    repeater: Repeater,
 }
 
 impl State {
@@ -151,7 +155,7 @@ impl State {
             stalled: false,
             waiting,
             ime: Ime::new(),
-            repeat_info: None,
+            repeater: Repeater::default(),
         }
     }
 
@@ -252,6 +256,8 @@ impl State {
         // fd は、送った要求を flush し終えるまで閉じない(event_loop が flush の後に閉じる)。
         self.sent_keymap = Some(copy);
         self.keyboard = Some(keyboard);
+        // keymap が替わったら、繰り返しを止める。
+        self.repeater.stop();
         if first {
             log(Message::Ready);
         }
@@ -271,21 +277,67 @@ impl State {
                     .and_then(|keyboard| keyboard.translate(key, &self.switch_keys));
                 let (route, requests) = self.ime.key_press(event);
                 self.routes.press(key, route);
+                // 始めるのは、消費して、繰り返してよい操作で、未確定文字が変わったときだけ(3.7)。ほかのキーを押したら止める。
+                let repeats = route == Route::Consumed
+                    && event.as_ref().is_some_and(repeat::repeatable)
+                    && self.ime.last_kind() == Some(OutcomeKind::Updated)
+                    && self
+                        .keyboard
+                        .as_ref()
+                        .is_some_and(|keyboard| keyboard.repeats(key));
+                match event {
+                    Some(event) if repeats => self.repeater.start(key, event, Instant::now()),
+                    _ => self.repeater.stop(),
+                }
                 self.send(&requests, |this| {
                     virtual_keyboard.key(time, key, KeyState::Pressed.into());
                     this.queued(KEY_REQUEST_BYTES);
                 });
             }
-            WEnum::Value(KeyState::Released) => match self.routes.release(key) {
-                Some(Route::Application) => {
-                    virtual_keyboard.key(time, key, KeyState::Released.into());
-                    self.queued(KEY_REQUEST_BYTES);
+            WEnum::Value(KeyState::Released) => {
+                if self.repeater.key() == Some(key) {
+                    self.repeater.stop();
                 }
-                // 消費した押下の「離した」と、押したことを覚えていないキーの「離した」は、どこへも渡さない。
-                Some(Route::Consumed) | None => {}
-            },
+                match self.routes.release(key) {
+                    Some(Route::Application) => {
+                        virtual_keyboard.key(time, key, KeyState::Released.into());
+                        self.queued(KEY_REQUEST_BYTES);
+                    }
+                    // 消費した押下の「離した」と、押したことを覚えていないキーの「離した」は、どこへも渡さない。
+                    Some(Route::Consumed) | None => {}
+                }
+            }
             _ => {}
         }
+    }
+
+    /// 繰り返しの締切が来ていれば、1 回繰り返す(`docs/stage2-design.md` の 3.7)。
+    ///
+    /// 今の XKB の状態で Event を作り直し、前の判定([`repeat::repeatable`])が偽なら、適用せずに止める。
+    /// 適用した結果が、消費して未確定文字が変わったもの(`Updated`)でなければ止める。どの場合も、キーはアプリへ渡さない
+    /// (押下と「離した」の配り先は、押したときの記録のまま)。
+    fn repeat_due(&mut self, now: Instant) {
+        let Some(key) = self.repeater.due(now) else {
+            return;
+        };
+        let Some(event) = self.repeat_event(key).filter(repeat::repeatable) else {
+            self.repeater.stop();
+            return;
+        };
+        let (route, requests) = self.ime.key_press(Some(event));
+        let requests: Vec<Request> = requests
+            .into_iter()
+            .filter(|request| *request != Request::ForwardKey)
+            .collect();
+        self.send(&requests, |_| {});
+        if route != Route::Consumed || self.ime.last_kind() != Some(OutcomeKind::Updated) {
+            self.repeater.stop();
+        }
+    }
+
+    /// 繰り返すキーの Event を、今の XKB の状態(修飾キーを含む)で作り直す(決定 9 の案 Y)。
+    fn repeat_event(&self, key: u32) -> Option<Event> {
+        self.keyboard.as_ref()?.translate(key, &self.switch_keys)
     }
 
     /// 要求を、並んだ順に送る。[`Request::ForwardKey`] では `forward` を呼ぶ。
@@ -390,9 +442,20 @@ fn event_loop(connection: &Connection, queue: &mut EventQueue<State>, state: &mu
         let Some(guard) = queue.prepare_read() else {
             continue;
         };
+        let deadline = state
+            .repeater
+            .deadline()
+            .map(|deadline| deadline.saturating_duration_since(Instant::now()));
         let waited = {
             let fd = guard.connection_fd();
-            wait::wait(&mut poller, fd, sent, &mut state.waiting, signals::received)
+            wait::wait(
+                &mut poller,
+                fd,
+                sent,
+                &mut state.waiting,
+                deadline,
+                signals::received,
+            )
         };
         let ready = match waited {
             Waited::Ready(ready) => ready,
@@ -408,7 +471,10 @@ fn event_loop(connection: &Connection, queue: &mut EventQueue<State>, state: &mu
                 Err(WaylandError::Io(error)) if error.kind() == io::ErrorKind::WouldBlock => {}
                 Err(error) => return wayland_failed(error),
             }
+        } else {
+            drop(guard);
         }
+        state.repeat_due(Instant::now());
     }
 }
 
@@ -502,8 +568,15 @@ impl Dispatch<ZwpInputMethodV2, ()> for State {
                 log(Message::Unavailable);
                 state.finish(Exit::Unavailable);
             }
-            zwp_input_method_v2::Event::Activate => state.ime.activate(),
-            zwp_input_method_v2::Event::Deactivate => state.ime.deactivate(),
+            // 入力文脈が替わったら、繰り返しを止める。
+            zwp_input_method_v2::Event::Activate => {
+                state.repeater.stop();
+                state.ime.activate();
+            }
+            zwp_input_method_v2::Event::Deactivate => {
+                state.repeater.stop();
+                state.ime.deactivate();
+            }
             zwp_input_method_v2::Event::ContentType { hint, purpose } => {
                 state.ime.content_type(u32::from(hint), u32::from(purpose));
             }
@@ -544,7 +617,7 @@ impl Dispatch<ZwpInputMethodKeyboardGrabV2, ()> for State {
                 ..
             } => state.on_modifiers(mods_depressed, mods_latched, mods_locked, group),
             zwp_input_method_keyboard_grab_v2::Event::RepeatInfo { rate, delay } => {
-                state.repeat_info = Some((rate, delay));
+                state.repeater.set_info(RepeatInfo { rate, delay });
             }
             _ => {}
         }
