@@ -25,6 +25,9 @@ passthrough(docs/stage2-design.md の 7 の 2-1):
     4. kieli-wayland のログは決まった文だけ(C14 の最初の形)
 text-input(7 の 2-3。テスト用のアプリ test-client window --text-input で):
     C12・C1・C2・C3・C6・C5(C8 は、テスト用のアプリに content_type の口ができてから)
+repeat(7 の 2-4。テスト用のアプリで。Seinas の repeat_info は 1 秒に 25 回、始めるまで 600 ms):
+    a を押し続けると繰り返し、Backspace を押し続けると空で止まってアプリへ渡らない。左は繰り返さない。
+    Shift を押しながら a を押し続け、途中で Shift を離すと、以後は「あ」になる(C9 の自動の部分)
 apps(7 の 2-3。本物の text-input-v3 対応アプリ。WSL に foot と gtk-4-examples が要る):
     gtk4-demo(entry_undo の入力欄):C1・C2・C6(Ctrl+A と Ctrl+Left)。アプリの WAYLAND_DEBUG の記録で届いた順を確かめ、
         画面(fake screen の dump)を PNG にして残す(作業用の場所の shots/)。
@@ -125,6 +128,15 @@ class Lines:
 
     def next_matching(self, pattern, what):
         return self.until(pattern, what)[-1]
+
+    def until_quiet(self, seconds):
+        """seconds の間なにも届かなくなるまで読み、読んだ行を返す。"""
+        seen = []
+        while True:
+            try:
+                seen.append(self.queue.get(timeout=seconds))
+            except queue.Empty:
+                return seen
 
 
 def wait_until(check, what):
@@ -396,6 +408,60 @@ def text_input(bench, results):
     results.append(bench.log_check(["kieli.log"]))
 
 
+def repeat(bench, results):
+    bench.compositors()
+    a = bench.window("A", "--text-input")
+    bench.start_kieli()
+    bench.wait_ready()
+    a.next_matching(r"window: text-input enter", "A の text-input enter")
+    time.sleep(0.3)
+    bench.tap(KEY_ZENKAKU_HANKAKU)
+
+    # a を 1.6 秒押し続ける(600 ms の後、40 ms ごと。およそ 25 回の繰り返し)。
+    bench.key(KEY_A, True)
+    time.sleep(1.6)
+    bench.key(KEY_A, False)
+    time.sleep(0.3)
+    lines = a.until_quiet(0.4)
+    preedits = [line[len("window: preedit "):] for line in lines if line.startswith("window: preedit ")]
+    grows = all(text == "あ" * (i + 1) for i, text in enumerate(preedits))
+    results.append((f"[repeat] a を押し続けると繰り返す(未確定文字の更新 {len(preedits)} 回、1 字ずつ増える)",
+                    len(preedits) >= 15 and grows))
+
+    # Backspace を押し続けると、空になったら止まり、Backspace はアプリへ渡らない。
+    bench.key(KEY_BACKSPACE, True)
+    time.sleep(0.6 + 0.04 * len(preedits) + 1.0)
+    bench.key(KEY_BACKSPACE, False)
+    lines = a.until_quiet(0.4)
+    preedits = [line[len("window: preedit "):] for line in lines if line.startswith("window: preedit ")]
+    no_key = not any(line.startswith("window: key 14 ") for line in lines)
+    results.append((f"[repeat] Backspace を押し続けると、空で止まり、アプリへ渡らない(最後の未確定文字 {preedits[-1:]!r})",
+                    bool(preedits) and preedits[-1] == "" and no_key))
+
+    # 未確定文字があるときの左は、押し続けても繰り返さない(何も届かない)。
+    bench.tap(KEY_A)
+    a.next_matching(r"window: preedit あ$", "左の前の「あ」")
+    bench.key(KEY_LEFT, True)
+    quiet = a.nothing_for(1.2, r"window: (preedit|commit|key 105 )")
+    bench.key(KEY_LEFT, False)
+    results.append(("[repeat] 未確定文字があるときの左は、押し続けても繰り返さない", quiet))
+    bench.tap(KEY_ESC)
+    a.next_matching(r"window: preedit ?$", "Esc の後の空の未確定文字")
+
+    # Shift を押しながら a を押し続け、途中で Shift を離すと、以後は「あ」(決定 9 の案 Y)。
+    bench.key(KEY_LEFT_SHIFT, True)
+    bench.key(KEY_A, True)
+    time.sleep(1.0)
+    bench.key(KEY_LEFT_SHIFT, False)
+    time.sleep(0.5)
+    bench.key(KEY_A, False)
+    lines = a.until_quiet(0.4)
+    preedits = [line[len("window: preedit "):] for line in lines if line.startswith("window: preedit ")]
+    last = preedits[-1] if preedits else ""
+    switched = last.startswith("Ａ") and last.endswith("あ") and "Ａあ" in last
+    results.append((f"[repeat] Shift を離すと、以後の繰り返しは「あ」になる(最後の未確定文字 {last!r})", switched))
+
+
 def shot(bench, name):
     """fake screen の dump(PPM)を、作業用の場所の shots/ に PNG で残す。"""
     data = (bench.work / "screen.ppm").read_bytes()
@@ -568,16 +634,17 @@ def main():
     parser = argparse.ArgumentParser()
     parser.add_argument("--seinas", required=True, type=Path)
     parser.add_argument("--kieli", type=Path, default=ROOT / "target/debug/kieli-wayland")
-    parser.add_argument("--scenario", choices=["passthrough", "text-input", "gtk", "foot", "all"], default="all")
+    parser.add_argument("--scenario", choices=["passthrough", "text-input", "repeat", "gtk", "foot", "all"],
+                        default="all")
     args = parser.parse_args()
     seinas_dir = args.seinas.resolve()
     kieli = args.kieli.resolve()
     print(f"kieli: {git_head(ROOT)}(作業ツリーの変更は {'あり' if dirty(ROOT) else 'なし'})、kieli-wayland: {kieli}")
     print(f"seinas: {git_head(seinas_dir)}({seinas_dir})")
 
-    scenarios = {"passthrough": passthrough, "text-input": text_input, "gtk": gtk, "foot": foot}
+    scenarios = {"passthrough": passthrough, "text-input": text_input, "repeat": repeat, "gtk": gtk, "foot": foot}
     # all は、本物のアプリの場面を含まない(アプリを入れていない手元でも回せるように)。
-    names = ["passthrough", "text-input"] if args.scenario == "all" else [args.scenario]
+    names = ["passthrough", "text-input", "repeat"] if args.scenario == "all" else [args.scenario]
     results = []
     for name in names:
         bench = Bench(seinas_dir, kieli, name)
