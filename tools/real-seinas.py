@@ -25,11 +25,17 @@ passthrough(docs/stage2-design.md の 7 の 2-1):
     4. kieli-wayland のログは決まった文だけ(C14 の最初の形)
 text-input(7 の 2-3。テスト用のアプリ test-client window --text-input で):
     C12・C1・C2・C3・C6・C5(C8 は、テスト用のアプリに content_type の口ができてから)
+apps(7 の 2-3。本物の text-input-v3 対応アプリ。WSL に foot と gtk-4-examples が要る):
+    gtk4-demo(entry_undo の入力欄):C1・C2・C6(Ctrl+A と Ctrl+Left)。アプリの WAYLAND_DEBUG の記録で届いた順を確かめ、
+        画面(fake screen の dump)を PNG にして残す(作業用の場所の shots/)。
+    foot(端末。中で cat を raw のモードで動かし、端末へ届いたバイト列をファイルに書く):C1・C6(Ctrl+A と Ctrl+Left)
 終わりの値:0 は全部通った、1 は落ちたものがある。始めた子のプロセスは、終わるときに pid で止める。
 """
 
 import argparse
 import os
+import struct
+import zlib
 import queue
 import re
 import signal
@@ -58,6 +64,12 @@ KEY_F6 = 64
 KEY_F7 = 65
 KEY_F12 = 88
 KEY_LEFT = 105
+KEY_DELETE = 111
+KEY_B = 48
+KEY_C = 46
+KEY_D = 32
+KEY_E = 18
+KEY_F = 33
 
 ROOT = Path(__file__).resolve().parent.parent
 
@@ -160,11 +172,12 @@ class Bench:
         print(f"起動: {name}(pid {process.pid})")
         return process
 
-    def compositors(self):
+    def compositors(self, size="640x480", dump=False):
+        extra = ["--dump", str(self.work / "screen.ppm")] if dump else []
         self.parent = self.start(
             "seinas-standalone(親)",
             [str(self.bins / "seinas-standalone"), "--test-input", "--no-ime-socket",
-             "--fake", "640x480", "--socket", str(self.work / "wl"), "--fonts", str(self.fonts)],
+             "--fake", size, *extra, "--socket", str(self.work / "wl"), "--fonts", str(self.fonts)],
             self.env, stdin=subprocess.PIPE, stderr=open(self.work / "parent.log", "wb"),
         )
         wait_until(lambda: (self.work / "wl").exists(), "親のソケット")
@@ -383,6 +396,157 @@ def text_input(bench, results):
     results.append(bench.log_check(["kieli.log"]))
 
 
+def shot(bench, name):
+    """fake screen の dump(PPM)を、作業用の場所の shots/ に PNG で残す。"""
+    data = (bench.work / "screen.ppm").read_bytes()
+    match = re.match(rb"P6\s+(\d+)\s+(\d+)\s+\d+\s", data)
+    width, height = int(match.group(1)), int(match.group(2))
+    pixels = data[match.end():]
+    raw = b"".join(b"\0" + pixels[y * width * 3:(y + 1) * width * 3] for y in range(height))
+
+    def chunk(kind, body):
+        return struct.pack(">I", len(body)) + kind + body + struct.pack(">I", zlib.crc32(kind + body))
+
+    png = (b"\x89PNG\r\n\x1a\n" + chunk(b"IHDR", struct.pack(">IIBBBBB", width, height, 8, 2, 0, 0, 0))
+           + chunk(b"IDAT", zlib.compress(raw)) + chunk(b"IEND", b""))
+    (bench.work / "shots").mkdir(exist_ok=True)
+    (bench.work / "shots" / f"{name}.png").write_bytes(png)
+
+
+def app_env(bench):
+    """本物のアプリの環境。フォントの置き場(利用者のフォントを含む)は、ふだんのまま使う。"""
+    env = dict(bench.env, WAYLAND_DISPLAY=str(bench.work / "seinas-0"), GDK_BACKEND="wayland",
+               GSK_RENDERER="cairo", WAYLAND_DEBUG="1", HOME=str(Path.home()), LANG="C.UTF-8")
+    env.pop("XDG_DATA_HOME")
+    env.pop("XDG_CONFIG_HOME")
+    return env
+
+
+def protocol_order(log, first, second):
+    """アプリの WAYLAND_DEBUG の記録で、first に合う行の後に second に合う行があるか(最後の組で見る)。"""
+    lines = log.read_text(errors="replace").splitlines()
+    firsts = [i for i, line in enumerate(lines) if re.search(first, line)]
+    seconds = [i for i, line in enumerate(lines) if re.search(second, line)]
+    return bool(firsts) and bool(seconds) and firsts[-1] < seconds[-1], lines
+
+
+def type_direct_abc_def(bench):
+    for code in (KEY_A, KEY_B, KEY_C, KEY_SPACE, KEY_D, KEY_E, KEY_F):
+        bench.tap(code)
+        time.sleep(0.05)
+
+
+def gtk(bench, results):
+    bench.compositors(size="1024x768", dump=True)
+    bench.start_kieli()
+    bench.wait_ready()
+    app_log = bench.work / "gtk4-demo.log"
+    app = bench.start("gtk4-demo --run=entry_undo", ["gtk4-demo", "--run=entry_undo"], app_env(bench),
+                      stderr=open(app_log, "wb"))
+    wait_until(lambda: b"zwp_text_input_v3" in app_log.read_bytes() and b".enter(" in app_log.read_bytes(),
+               "gtk4-demo の text-input enter")
+    time.sleep(1.0)
+
+    # C1:入力欄に abc def を直接入力のモードで入れ、半角/全角でひらがなにして「か」を確定する。
+    type_direct_abc_def(bench)
+    bench.tap(KEY_ZENKAKU_HANKAKU)
+    bench.tap(KEY_K, KEY_A)
+    time.sleep(0.8)
+    shot(bench, "gtk-1-preedit-ka")
+    bench.tap(KEY_ENTER)
+    time.sleep(0.8)
+    shot(bench, "gtk-2-committed-ka")
+    log = app_log.read_text(errors="replace")
+    c1 = 'preedit_string("か", 3, 3)' in log and 'commit_string("か")' in log
+    results.append(("[gtk] C1 未確定文字「か」が届き、Enter で「か」が確定する(画面:gtk-1・gtk-2)", c1))
+
+    # C2:k y → Backspace → Esc。
+    bench.tap(KEY_K, KEY_Y, KEY_BACKSPACE)
+    time.sleep(0.5)
+    bench.tap(KEY_ESC)
+    time.sleep(0.5)
+    preedits = re.findall(r'preedit_string\("([^"]*)"', app_log.read_text(errors="replace"))
+    c2 = preedits[-4:] == ["ｋ", "ｋｙ", "ｋ", ""]
+    results.append((f"[gtk] C2 Backspace で「ｋｙ」が「ｋ」に戻り、Esc で空になる(届いた未確定文字: {preedits[-4:]})", c2))
+
+    # C6 の 1:欄を abc def にし直して、「か」の後に Ctrl+A。正しい順なら、か を含む全体が選ばれる。
+    bench.key(KEY_LEFT_CTRL, True)
+    bench.tap(KEY_A)
+    bench.key(KEY_LEFT_CTRL, False)
+    bench.tap(KEY_DELETE)
+    bench.tap(KEY_ZENKAKU_HANKAKU)
+    type_direct_abc_def(bench)
+    bench.tap(KEY_ZENKAKU_HANKAKU)
+    bench.tap(KEY_K, KEY_A)
+    time.sleep(0.5)
+    bench.key(KEY_LEFT_CTRL, True)
+    bench.tap(KEY_A)
+    bench.key(KEY_LEFT_CTRL, False)
+    time.sleep(0.8)
+    shot(bench, "gtk-3-ctrl-a")
+    ordered, _ = protocol_order(app_log, r'commit_string\("か"\)', r"wl_keyboard@\d+\.key\(\d+, \d+, 30, 1\)")
+    results.append(("[gtk] C6 Ctrl+A:アプリに commit_string(か) が key(30) より先に届く(画面:gtk-3。か を含む全体が選ばれる)",
+                    ordered))
+
+    # C6 の 2:欄を abc def にし直して、「か」の後に Ctrl+Left。正しい順なら、欄は abc defか のまま。
+    bench.tap(KEY_DELETE)
+    bench.tap(KEY_ZENKAKU_HANKAKU)
+    type_direct_abc_def(bench)
+    bench.tap(KEY_ZENKAKU_HANKAKU)
+    bench.tap(KEY_K, KEY_A)
+    time.sleep(0.5)
+    bench.key(KEY_LEFT_CTRL, True)
+    bench.tap(KEY_LEFT)
+    bench.key(KEY_LEFT_CTRL, False)
+    time.sleep(0.8)
+    shot(bench, "gtk-4-ctrl-left")
+    ordered, _ = protocol_order(app_log, r'commit_string\("か"\)', r"wl_keyboard@\d+\.key\(\d+, \d+, 105, 1\)")
+    results.append(("[gtk] C6 Ctrl+Left:アプリに commit_string(か) が key(105) より先に届く(画面:gtk-4。欄は abc defか)",
+                    ordered))
+    print(f"gtk4-demo: {'動いている' if app.poll() is None else '終わった'}")
+
+
+def foot(bench, results):
+    bench.compositors(size="1024x768", dump=True)
+    bench.start_kieli()
+    bench.wait_ready()
+    out = bench.work / "foot-input.bin"
+    app_log = bench.work / "foot.log"
+    bench.start("foot", ["foot", "sh", "-c", f"stty raw -echo; exec cat > {out}"], app_env(bench),
+                stderr=open(app_log, "wb"))
+    wait_until(lambda: out.exists() and b".enter(" in app_log.read_bytes(), "foot の起動")
+    time.sleep(1.0)
+    type_direct_abc_def(bench)
+    bench.tap(KEY_ZENKAKU_HANKAKU)
+    bench.tap(KEY_K, KEY_A)
+    time.sleep(0.8)
+    shot(bench, "foot-1-preedit-ka")
+    bench.tap(KEY_ENTER)
+    # C6:「か」の後に Ctrl+A、「か」の後に Ctrl+Left。
+    bench.tap(KEY_K, KEY_A)
+    time.sleep(0.3)
+    bench.key(KEY_LEFT_CTRL, True)
+    bench.tap(KEY_A)
+    bench.key(KEY_LEFT_CTRL, False)
+    bench.tap(KEY_K, KEY_A)
+    time.sleep(0.3)
+    bench.key(KEY_LEFT_CTRL, True)
+    bench.tap(KEY_LEFT)
+    bench.key(KEY_LEFT_CTRL, False)
+    time.sleep(1.0)
+    shot(bench, "foot-2-after")
+    data = out.read_bytes()
+    print(f"foot へ届いたバイト列: {data!r}")
+    ka = "か".encode()
+    c1 = data.startswith(b"abc def" + ka)
+    results.append(("[foot] C1 直接入力の abc def の後に、確定した「か」が端末へ届く", c1))
+    rest = data[len(b"abc def" + ka):]
+    results.append(("[foot] C6 Ctrl+A:「か」が 0x01(Ctrl+A)より先に端末へ届く", rest.startswith(ka + b"\x01")))
+    rest = rest[len(ka) + 1:]
+    results.append((f"[foot] C6 Ctrl+Left:「か」が Ctrl+Left のエスケープ列より先に端末へ届く(残り: {rest!r})",
+                    rest.startswith(ka + b"\x1b")))
+
+
 def known_messages():
     """kieli-wayland の log.rs の、決まった文の一覧。"""
     source = (ROOT / "crates/kieli-wayland/src/log.rs").read_text()
@@ -404,15 +568,16 @@ def main():
     parser = argparse.ArgumentParser()
     parser.add_argument("--seinas", required=True, type=Path)
     parser.add_argument("--kieli", type=Path, default=ROOT / "target/debug/kieli-wayland")
-    parser.add_argument("--scenario", choices=["passthrough", "text-input", "all"], default="all")
+    parser.add_argument("--scenario", choices=["passthrough", "text-input", "gtk", "foot", "all"], default="all")
     args = parser.parse_args()
     seinas_dir = args.seinas.resolve()
     kieli = args.kieli.resolve()
     print(f"kieli: {git_head(ROOT)}(作業ツリーの変更は {'あり' if dirty(ROOT) else 'なし'})、kieli-wayland: {kieli}")
     print(f"seinas: {git_head(seinas_dir)}({seinas_dir})")
 
-    scenarios = {"passthrough": passthrough, "text-input": text_input}
-    names = list(scenarios) if args.scenario == "all" else [args.scenario]
+    scenarios = {"passthrough": passthrough, "text-input": text_input, "gtk": gtk, "foot": foot}
+    # all は、本物のアプリの場面を含まない(アプリを入れていない手元でも回せるように)。
+    names = ["passthrough", "text-input"] if args.scenario == "all" else [args.scenario]
     results = []
     for name in names:
         bench = Bench(seinas_dir, kieli, name)
