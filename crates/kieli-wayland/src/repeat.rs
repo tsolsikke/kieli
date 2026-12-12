@@ -3,6 +3,8 @@
 //! - 繰り返すのは、未確定文字が変わる操作(文字の入力と Backspace)だけ([`repeatable`]。前の判定)。
 //! - 繰り返すたびに、物理のキーの番号から、今の XKB の状態で Event を作り直す(Shift を離せば、以後は小文字)。
 //! - 締切は単調時計で決め、処理が遅れても、遅れた分をまとめて打たない(次の締切は、起きた時刻から決め直す)。
+//! - 間隔には下限([`MIN_INTERVAL`])を付ける。rate がとても大きくても、期限 0 の poll を続けない。
+//! - rate か delay が負の `repeat_info` は、壊れた値として扱い、繰り返さない。
 //!
 //! Wayland の型も時計の源も持たず、時刻は呼ぶ側が渡す(テストで差し替えるため)。
 
@@ -20,6 +22,9 @@ pub fn repeatable(event: &Event) -> bool {
     }
 }
 
+/// 繰り返しの間隔の下限。rate が 1,000 を越えても、これより短くしない。
+pub const MIN_INTERVAL: Duration = Duration::from_millis(1);
+
 /// grab の `repeat_info`。
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub struct RepeatInfo {
@@ -27,6 +32,18 @@ pub struct RepeatInfo {
     pub rate: i32,
     /// 押してから、繰り返しを始めるまで(ミリ秒)。
     pub delay: i32,
+}
+
+impl RepeatInfo {
+    /// rate も delay も負でないか。負の値は、プロトコルの決まりに合わない、壊れた値。
+    pub fn is_valid(&self) -> bool {
+        self.rate >= 0 && self.delay >= 0
+    }
+
+    /// 繰り返しの間隔(rate が 0 より大きいときだけ使う)。下限は [`MIN_INTERVAL`]。
+    fn interval(&self) -> Duration {
+        Duration::from_micros(1_000_000 / self.rate.max(1) as u64).max(MIN_INTERVAL)
+    }
 }
 
 /// 繰り返しているキーと、次の締切。
@@ -40,21 +57,30 @@ pub struct Repeater {
 
 impl Repeater {
     /// `repeat_info` が届いた。rate が 0 なら、今の繰り返しを止める。変わったら、次の締切から従う。
-    pub fn set_info(&mut self, info: RepeatInfo) {
+    ///
+    /// 壊れた値(rate か delay が負)なら、今の繰り返しを止め、以後も繰り返さず、偽を返す(ログは呼ぶ側が出す)。
+    pub fn set_info(&mut self, info: RepeatInfo) -> bool {
+        if !info.is_valid() {
+            self.info = None;
+            self.stop();
+            return false;
+        }
         self.info = Some(info);
-        if info.rate <= 0 {
+        if info.rate == 0 {
             self.stop();
         }
+        true
     }
 
     /// `key` の繰り返しを始める(`event` は押したときの Event)。`repeat_info` が無いか、rate が 0 なら始めない。
+    /// 壊れた `repeat_info` を受けた後は、`repeat_info` が無いのと同じ。
     pub fn start(&mut self, key: u32, event: Event, now: Instant) {
         self.stop();
         let Some(info) = self.info.filter(|info| info.rate > 0) else {
             return;
         };
         self.key = Some((key, event));
-        self.next = Some(now + Duration::from_millis(info.delay.max(0) as u64));
+        self.next = Some(now + Duration::from_millis(info.delay as u64));
     }
 
     /// 繰り返しを止める。
@@ -85,8 +111,7 @@ impl Repeater {
             return None;
         }
         let info = self.info?;
-        let interval = Duration::from_micros(1_000_000 / info.rate.max(1) as u64);
-        self.next = Some(now + interval);
+        self.next = Some(now + info.interval());
         self.key()
     }
 }
@@ -163,6 +188,75 @@ mod tests {
         repeater.set_info(info(0, 100));
         assert_eq!(repeater.key(), None);
         assert_eq!(repeater.due(t0 + Duration::from_secs(1)), None);
+    }
+
+    #[test]
+    fn a_negative_repeat_info_is_broken_and_nothing_repeats() {
+        let t0 = Instant::now();
+        for broken in [
+            info(-1, 100),
+            info(25, -1),
+            info(-25, -600),
+            info(i32::MIN, 0),
+        ] {
+            let mut repeater = Repeater::default();
+            repeater.set_info(info(25, 100));
+            repeater.start(30, Event::Char('a'), t0);
+            // 繰り返しの途中で壊れた値が届いたら止め、以後も始めない。
+            assert!(!repeater.set_info(broken), "{broken:?}");
+            assert_eq!(repeater.key(), None, "{broken:?}");
+            assert_eq!(
+                repeater.due(t0 + Duration::from_secs(1)),
+                None,
+                "{broken:?}"
+            );
+            repeater.start(30, Event::Char('a'), t0);
+            assert_eq!(repeater.key(), None, "{broken:?}");
+            assert_eq!(repeater.deadline(), None, "{broken:?}");
+            // 正しい値が届けば、また繰り返す。
+            assert!(repeater.set_info(info(25, 100)));
+            repeater.start(30, Event::Char('a'), t0);
+            assert_eq!(repeater.key(), Some(30), "{broken:?}");
+        }
+        // rate 0 は壊れた値ではない(繰り返さないという決まりの値)。
+        assert!(Repeater::default().set_info(info(0, 0)));
+    }
+
+    #[test]
+    fn a_huge_rate_is_limited_to_the_minimum_interval() {
+        // 1,000,000 を越えると、割った間隔は 0 になる。1,000 を越えると、1 ms より短くなる。
+        for rate in [i32::MAX, 2_000_000, 1_000_001, 5_000, 1_001] {
+            let t0 = Instant::now();
+            let mut repeater = Repeater::default();
+            repeater.set_info(info(rate, 0));
+            repeater.start(30, Event::Char('a'), t0);
+            assert_eq!(repeater.due(t0), Some(30), "{rate}");
+            // 同じ時刻で起き直しても打たず、締切は 1 ms 先(期限 0 の poll を続けない)。
+            assert_eq!(repeater.due(t0), None, "{rate}");
+            assert_eq!(repeater.deadline(), Some(t0 + MIN_INTERVAL), "{rate}");
+            assert_eq!(
+                repeater.due(t0 + Duration::from_micros(999)),
+                None,
+                "{rate}"
+            );
+            let t1 = t0 + MIN_INTERVAL;
+            assert_eq!(repeater.due(t1), Some(30), "{rate}");
+            // 1 秒遅れて起きても、1 回だけ打つ(遅れた分をまとめない)。
+            let late = t1 + Duration::from_secs(1);
+            assert_eq!(repeater.due(late), Some(30), "{rate}");
+            assert_eq!(repeater.due(late), None, "{rate}");
+            assert_eq!(repeater.deadline(), Some(late + MIN_INTERVAL), "{rate}");
+        }
+        // 1,000 までは、rate のとおりの間隔。
+        let t0 = Instant::now();
+        let mut repeater = Repeater::default();
+        repeater.set_info(info(1_000, 0));
+        repeater.start(30, Event::Char('a'), t0);
+        assert_eq!(repeater.due(t0), Some(30));
+        assert_eq!(repeater.deadline(), Some(t0 + Duration::from_millis(1)));
+        repeater.set_info(info(500, 0));
+        assert_eq!(repeater.due(t0 + Duration::from_millis(1)), Some(30));
+        assert_eq!(repeater.deadline(), Some(t0 + Duration::from_millis(3)));
     }
 
     #[test]

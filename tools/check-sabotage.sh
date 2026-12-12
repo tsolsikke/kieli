@@ -106,6 +106,11 @@ sabotage_repeat_stale() {
     sed -i 's|self.keyboard.as_ref()?.translate(key, &self.switch_keys)$|self.repeater.pressed_event().filter(\|_\| key > 0)|' "$app"
     grep -q 'self.repeater.pressed_event().filter' "$app"
 }
+# キーの繰り返しの間隔の下限を外す(rate がとても大きいと、期限 0 の poll を続ける)。
+sabotage_repeat_spin() {
+    sed -i 's|as u64).max(MIN_INTERVAL)$|as u64)|' crates/kieli-wayland/src/repeat.rs
+    ! grep -q 'max(MIN_INTERVAL)' crates/kieli-wayland/src/repeat.rs
+}
 # 押したことを覚えていないキーの「離した」も、アプリへ渡す(配り先を見ない)。
 sabotage_release_leak() {
     sed -i 's|self.pressed.remove(&key)$|self.pressed.remove(\&key).or(Some(Route::Application))|' crates/kieli-wayland/src/routes.rs
@@ -125,6 +130,7 @@ try send_hang "test"
 try send_spin "test"
 try release_leak "test"
 try repeat_stale "test"
+try repeat_spin "test"
 export KIELI_NO_STD_TARGET=no-such-target-none
 try target_missing "no_std"
 unset KIELI_NO_STD_TARGET

@@ -6,9 +6,12 @@ mod fake;
 
 use std::time::Duration;
 
+use kieli_wayland::log::Message;
+
 use fake::{Config, Fake, Kieli, Order, Seen, assert_only_known_messages, wait_exit};
 
 const KEY_BACKSPACE: u32 = 14;
+const KEY_I: u32 = 23;
 const KEY_A: u32 = 30;
 const KEY_ZENKAKU_HANKAKU: u32 = 41;
 const KEY_SPACE: u32 = 57;
@@ -22,8 +25,13 @@ const QUIET: Duration = Duration::from_millis(250);
 
 /// 入力文脈をアクティブにし、ひらがなのモードにする。
 fn start(name: &str) -> (Fake, Kieli) {
+    start_with(name, (50, 100))
+}
+
+/// `start` と同じ。grab へ送る repeat_info を `repeat` にする。
+fn start_with(name: &str, repeat: (i32, i32)) -> (Fake, Kieli) {
     let config = Config {
-        repeat: (50, 100),
+        repeat,
         ..Config::ime_socket()
     };
     let keymap = config.keymap.clone();
@@ -39,11 +47,12 @@ fn start(name: &str) -> (Fake, Kieli) {
     (fake, kieli)
 }
 
-fn finish(fake: Fake, kieli: Kieli) {
+fn finish(fake: Fake, kieli: Kieli) -> String {
     fake.order(Order::Disconnect);
     let (code, stderr) = wait_exit(kieli);
     assert_eq!(code, Some(13), "{stderr}");
     assert_only_known_messages(&stderr);
+    stderr
 }
 
 fn tap(fake: &Fake, key: u32) {
@@ -51,11 +60,12 @@ fn tap(fake: &Fake, key: u32) {
     fake.order(Order::Key(key, false));
 }
 
-/// 届いたものを、`QUIET` の間なにも届かなくなるまで集める。
+/// 届いたものを、`QUIET` の間なにも届かなくなるまで集める。止まらずに届き続けるなら、落とす。
 fn collect(fake: &Fake) -> Vec<Seen> {
     let mut seen = Vec::new();
     while let Some(item) = fake.next_within(QUIET) {
         seen.push(item);
+        assert!(seen.len() <= 200, "繰り返しが止まらない: {:?}", seen.last());
     }
     seen
 }
@@ -220,6 +230,93 @@ fn a_modifier_that_makes_the_key_unrepeatable_stops_without_applying() {
     // Ctrl を離しても、繰り返しは止まったまま。A の「離した」も、アプリへ渡らない(押したときの配り先のまま)。
     fake.order(Order::Modifiers(0, 0, 0, 0));
     assert_eq!(fake.next(), Seen::VirtualModifiers(0, 0, 0, 0));
+    fake.nothing_for(QUIET);
+    fake.order(Order::Key(KEY_A, false));
+    fake.nothing_for(QUIET);
+    finish(fake, kieli);
+}
+
+#[test]
+fn a_negative_repeat_info_is_logged_and_nothing_repeats() {
+    let broken = Message::RepeatInfoInvalid.text();
+    for (name, repeat) in [
+        ("repeat-negative-rate", (-50, 100)),
+        ("repeat-negative-delay", (50, -100)),
+    ] {
+        let (fake, kieli) = start_with(name, repeat);
+        fake.order(Order::Key(KEY_A, true));
+        std::thread::sleep(Duration::from_millis(400));
+        fake.order(Order::Key(KEY_A, false));
+        // 押した 1 回だけで、繰り返さない。
+        let seen = collect(&fake);
+        only_preedits(&seen);
+        assert_eq!(preedits(&seen), ["あ"], "{repeat:?}");
+        let stderr = finish(fake, kieli);
+        assert_eq!(
+            stderr.lines().filter(|line| line.ends_with(broken)).count(),
+            1,
+            "{repeat:?}: {stderr}"
+        );
+        // 値そのものは、ログに出さない。
+        assert!(
+            !stderr.contains("-50") && !stderr.contains("-100"),
+            "{stderr}"
+        );
+    }
+    // ふつうの値では、そのログは出ない。
+    let (fake, kieli) = start("repeat-valid-info");
+    let stderr = finish(fake, kieli);
+    assert!(!stderr.contains(broken), "{stderr}");
+}
+
+#[test]
+fn pressing_another_key_while_repeating_moves_the_repeat_to_the_new_key() {
+    let (fake, kieli) = start("repeat-other-key");
+    fake.order(Order::Key(KEY_A, true));
+    wait_preedit(&fake, "あああ");
+    // a を押したまま i を押し続けると、a の繰り返しは止まり、以後は「い」が繰り返す。
+    fake.order(Order::Key(KEY_I, true));
+    let mut held = None;
+    loop {
+        match fake.next() {
+            Seen::Preedit(text, _, _) if text.ends_with("いいい") => {
+                held = held.or(Some(text));
+                break;
+            }
+            Seen::Preedit(text, _, _) if text.ends_with('い') => held = held.or(Some(text)),
+            Seen::Preedit(..) | Seen::Commit(_) => {}
+            other => panic!("思わぬもの: {other:?}"),
+        }
+    }
+    // 「い」の後ろに「あ」が入らない(a の繰り返しは戻らない)。
+    let first = held.unwrap();
+    let base = first.trim_end_matches('い');
+    fake.order(Order::Key(KEY_I, false));
+    let seen = collect(&fake);
+    only_preedits(&seen);
+    for text in preedits(&seen) {
+        assert!(text.starts_with(base), "{text}");
+        assert!(text[base.len()..].chars().all(|c| c == 'い'), "{text}");
+    }
+    // i を離した後は、まだ押している a も繰り返さない。
+    fake.nothing_for(QUIET);
+    fake.order(Order::Key(KEY_A, false));
+    fake.nothing_for(QUIET);
+    finish(fake, kieli);
+}
+
+#[test]
+fn pressing_an_unrepeatable_key_while_repeating_stops_the_repeat() {
+    let (fake, kieli) = start("repeat-other-left");
+    fake.order(Order::Key(KEY_A, true));
+    wait_preedit(&fake, "あああ");
+    // a を押したまま左を押し続けると、a の繰り返しは止まり、左は繰り返さない(何も繰り返さない)。
+    fake.order(Order::Key(KEY_LEFT, true));
+    let seen = collect(&fake);
+    // 左を押す前に打った分の更新は届いてよい。左はアプリへ渡らない(消費して何もしない)。
+    only_preedits(&seen);
+    fake.nothing_for(QUIET);
+    fake.order(Order::Key(KEY_LEFT, false));
     fake.nothing_for(QUIET);
     fake.order(Order::Key(KEY_A, false));
     fake.nothing_for(QUIET);

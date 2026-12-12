@@ -47,6 +47,8 @@ pub enum Message {
     PollFailed,
     /// poll が、ソケットの POLLOUT を受け付けない(EINVAL)ので、期限つきの poll での送り直しに切り替えた。
     PollOutUnsupported,
+    /// grab で届いた `repeat_info` の rate か delay が負(壊れた値として扱い、キーを繰り返さない)。
+    RepeatInfoInvalid,
     /// SIGTERM で終わる。
     StoppedBySigterm,
     /// SIGINT で終わる。
@@ -57,7 +59,7 @@ pub enum Message {
 
 impl Message {
     /// 出せる文の全部(テストで、ログの行がこの中のどれかであることを確かめる)。
-    pub const ALL: [Message; 22] = [
+    pub const ALL: [Message; 23] = [
         Message::Connected,
         Message::Ready,
         Message::CannotConnect,
@@ -77,6 +79,7 @@ impl Message {
         Message::SendQueueFull,
         Message::PollFailed,
         Message::PollOutUnsupported,
+        Message::RepeatInfoInvalid,
         Message::StoppedBySigterm,
         Message::StoppedBySigint,
         Message::SignalsNotInstalled,
@@ -111,6 +114,9 @@ impl Message {
             Message::PollFailed => "poll failed",
             Message::PollOutUnsupported => {
                 "poll does not take POLLOUT on the socket; the requests are sent again every 10 ms instead"
+            }
+            Message::RepeatInfoInvalid => {
+                "the compositor sent a negative repeat_info; held keys are not repeated"
             }
             Message::StoppedBySigterm => "stopped by SIGTERM",
             Message::StoppedBySigint => "stopped by SIGINT",

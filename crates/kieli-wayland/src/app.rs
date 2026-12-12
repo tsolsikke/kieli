@@ -617,7 +617,10 @@ impl Dispatch<ZwpInputMethodKeyboardGrabV2, ()> for State {
                 ..
             } => state.on_modifiers(mods_depressed, mods_latched, mods_locked, group),
             zwp_input_method_keyboard_grab_v2::Event::RepeatInfo { rate, delay } => {
-                state.repeater.set_info(RepeatInfo { rate, delay });
+                let valid = state.repeater.set_info(RepeatInfo { rate, delay });
+                if !valid {
+                    log(Message::RepeatInfoInvalid);
+                }
             }
             _ => {}
         }
