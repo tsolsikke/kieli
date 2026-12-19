@@ -111,6 +111,11 @@ sabotage_repeat_spin() {
     sed -i 's|as u64).max(MIN_INTERVAL)$|as u64)|' crates/kieli-wayland/src/repeat.rs
     ! grep -q 'max(MIN_INTERVAL)' crates/kieli-wayland/src/repeat.rs
 }
+# EINTR で poll をやり直すときに、残りの時間を数え直さない(シグナルが続くと、繰り返しの締切が来ない)。
+sabotage_eintr_stale() {
+    sed -i 's|remaining(until, poller.now());$|remaining(until, started);|' "$wait"
+    grep -q 'remaining(until, started);' "$wait"
+}
 # 押したことを覚えていないキーの「離した」も、アプリへ渡す(配り先を見ない)。
 sabotage_release_leak() {
     sed -i 's|self.pressed.remove(&key)$|self.pressed.remove(\&key).or(Some(Route::Application))|' crates/kieli-wayland/src/routes.rs
@@ -131,6 +136,7 @@ try send_spin "test"
 try release_leak "test"
 try repeat_stale "test"
 try repeat_spin "test"
+try eintr_stale "test"
 export KIELI_NO_STD_TARGET=no-such-target-none
 try target_missing "no_std"
 unset KIELI_NO_STD_TARGET

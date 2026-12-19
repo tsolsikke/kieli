@@ -44,6 +44,8 @@ fn parse_args(mut args: impl Iterator<Item = String>) -> Result<Option<Options>,
         match arg.as_str() {
             "-h" | "--help" => return Ok(None),
             "--no-switch-keys" => options.switch_keys = Some(SwitchKeys::none()),
+            // テストのときだけ使う、隠した指定(使い方の文には載せない。`docs/stage2-design.md` の 4.4)。
+            "--test-noop-sigusr1" => options.noop_sigusr1 = true,
             "--send-wait" => {
                 options.send_wait = match args.next().as_deref() {
                     Some("pollout") => Some(SendWait::PollOut),

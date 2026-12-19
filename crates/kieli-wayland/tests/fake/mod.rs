@@ -81,6 +81,9 @@ pub enum Order {
     Modifiers(u32, u32, u32, u32),
     /// grab へ新しい keymap を送る。
     Keymap(Vec<u8>),
+    /// grab へ、形式(`wl_keyboard` の keymap_format の数)と大きさを決めて keymap を送る(壊れた keymap のまね)。
+    /// バイト列を書いた memfd を渡し、大きさは `size` を名乗る。
+    KeymapRaw(u32, Vec<u8>, u32),
     /// クライアントの接続を切る(緊急解除と同じく、エラーを送らずに閉じる)。
     Disconnect,
     /// grab へ、キーの押下と解放の組を `count` 回続けて送る(evdev の番号)。
@@ -181,8 +184,14 @@ impl Fake {
 
     /// kieli-wayland を、この偽のコンポジタにつなぐ形で起こす。
     pub fn spawn_kieli(&self, args: &[&str]) -> Kieli {
+        self.spawn_kieli_with(args, &[])
+    }
+
+    /// `spawn_kieli` と同じ。環境変数 `envs` を足す。
+    pub fn spawn_kieli_with(&self, args: &[&str], envs: &[(&str, &str)]) -> Kieli {
         let child = Command::new(env!("CARGO_BIN_EXE_kieli-wayland"))
             .args(args)
+            .envs(envs.iter().copied())
             .env("WAYLAND_DISPLAY", &self.socket)
             .env("XDG_RUNTIME_DIR", &self.dir)
             .stdin(Stdio::null())
@@ -397,6 +406,12 @@ fn serve(
                 Order::Keymap(bytes) => {
                     if let Some(grab) = state.grab.clone() {
                         state.send_keymap(&grab, &bytes);
+                    }
+                }
+                Order::KeymapRaw(format, bytes, size) => {
+                    if let Some(grab) = state.grab.clone() {
+                        let fd = kieli_wayland::memfd::keymap_memfd(&bytes).unwrap();
+                        grab.keymap(format.try_into().expect("keymap_format"), fd.as_fd(), size);
                     }
                 }
                 Order::Disconnect => {

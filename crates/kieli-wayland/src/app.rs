@@ -58,6 +58,8 @@ pub struct Options {
     pub send_wait: Option<SendWait>,
     /// 送り待ちの量の上限(バイト)。
     pub max_pending_bytes: usize,
+    /// テストのときだけ使う:SIGUSR1 に何もしない処理を入れる(EINTR の確かめ。`docs/stage2-design.md` の 4.4)。
+    pub noop_sigusr1: bool,
 }
 
 impl Default for Options {
@@ -66,6 +68,7 @@ impl Default for Options {
             switch_keys: None,
             send_wait: None,
             max_pending_bytes: DEFAULT_MAX_PENDING_BYTES,
+            noop_sigusr1: false,
         }
     }
 }
@@ -91,7 +94,14 @@ pub fn run(options: Options) -> Exit {
         }
     };
     log(Message::Connected);
-    if let Err(error) = signals::install() {
+    let installed = signals::install().and_then(|()| {
+        if options.noop_sigusr1 {
+            signals::install_noop_sigusr1()
+        } else {
+            Ok(())
+        }
+    });
+    if let Err(error) = installed {
         log_io(Message::SignalsNotInstalled, &error);
         return Exit::Failure;
     }
@@ -442,10 +452,7 @@ fn event_loop(connection: &Connection, queue: &mut EventQueue<State>, state: &mu
         let Some(guard) = queue.prepare_read() else {
             continue;
         };
-        let deadline = state
-            .repeater
-            .deadline()
-            .map(|deadline| deadline.saturating_duration_since(Instant::now()));
+        let deadline = state.repeater.deadline();
         let waited = {
             let fd = guard.connection_fd();
             wait::wait(

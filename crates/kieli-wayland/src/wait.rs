@@ -1,9 +1,12 @@
 //! イベントループの待ち方(`docs/stage2-design.md` の 2.5・8.3)。
 //!
 //! poll を [`Poller`] で差し替えられる形にし、EINTR と EINVAL の扱いを、偽の poll のユニットテストで確かめる。
+//!
+//! 期限は、締切の時刻で持つ。EINTR で poll をやり直すたびに、残りの時間を今の時刻から数え直す
+//! (同じ残りの時間でやり直すと、シグナルが続く間、締切が来ない。`docs/stage2-design.md` の 4.4)。
 
 use std::os::fd::BorrowedFd;
-use std::time::Duration;
+use std::time::{Duration, Instant};
 
 use rustix::event::{PollFd, PollFlags};
 use rustix::io::Errno;
@@ -32,6 +35,11 @@ pub trait Poller {
         flags: PollFlags,
         timeout: Option<Duration>,
     ) -> Result<PollFlags, Errno>;
+
+    /// 今の時刻(テストで差し替える)。
+    fn now(&self) -> Instant {
+        Instant::now()
+    }
 }
 
 /// 本物の poll。
@@ -74,7 +82,12 @@ pub enum Waited {
     Failed(Errno),
 }
 
-/// 1 回待つ。`sent` は、送り残しが無いか。`deadline` は、ほかに待つ期限(キーの繰り返しの次の締切までの時間)。
+/// 締切までの残りの時間(過ぎていれば 0)。
+fn remaining(deadline: Option<Instant>, now: Instant) -> Option<Duration> {
+    deadline.map(|deadline| deadline.saturating_duration_since(now))
+}
+
+/// 1 回待つ。`sent` は、送り残しが無いか。`deadline` は、ほかに待つ締切(キーの繰り返しの次の締切の時刻)。
 /// `stop` は、終わるように頼むシグナルが届いたかを返す。
 ///
 /// - EINTR:シグナルが届いていれば [`Waited::Stop`]。届いていなければ、poll をやり直す。
@@ -85,22 +98,25 @@ pub fn wait(
     fd: BorrowedFd<'_>,
     sent: bool,
     waiting: &mut Waiting,
-    deadline: Option<Duration>,
+    deadline: Option<Instant>,
     stop: impl Fn() -> Option<StopSignal>,
 ) -> Waited {
+    // retry の期限も、待ち始めた時刻から決めた締切にする(EINTR でやり直しても延びない)。
+    let started = poller.now();
     loop {
         if let Some(signal) = stop() {
             return Waited::Stop(signal);
         }
-        let (flags, timeout) = match (sent, waiting.mode) {
+        let (flags, retry) = match (sent, waiting.mode) {
             (true, _) => (PollFlags::IN, None),
             (false, SendWait::PollOut) => (PollFlags::IN | PollFlags::OUT, None),
-            (false, SendWait::Retry(interval)) => (PollFlags::IN, Some(interval)),
+            (false, SendWait::Retry(interval)) => (PollFlags::IN, Some(started + interval)),
         };
-        let timeout = match (timeout, deadline) {
+        let until = match (retry, deadline) {
             (Some(a), Some(b)) => Some(a.min(b)),
             (a, b) => a.or(b),
         };
+        let timeout = remaining(until, poller.now());
         match poller.poll(fd, flags, timeout) {
             Ok(ready) => return Waited::Ready(ready),
             Err(Errno::INTR) => continue,
@@ -121,9 +137,12 @@ mod tests {
     use std::os::fd::AsFd;
 
     /// 決めた順に結果を返す、偽の poll。呼ばれたときの印と期限を覚える。
+    /// 時計は差し替えたもので、poll を 1 回呼ぶたびに `step` だけ進む(poll の中で時間が経った形)。
     struct FakePoller {
         results: Vec<Result<PollFlags, Errno>>,
         calls: Vec<(PollFlags, Option<Duration>)>,
+        clock: Instant,
+        step: Duration,
     }
 
     impl FakePoller {
@@ -132,6 +151,8 @@ mod tests {
             Self {
                 results,
                 calls: Vec::new(),
+                clock: Instant::now(),
+                step: Duration::ZERO,
             }
         }
     }
@@ -144,7 +165,12 @@ mod tests {
             timeout: Option<Duration>,
         ) -> Result<PollFlags, Errno> {
             self.calls.push((flags, timeout));
+            self.clock += self.step;
             self.results.pop().expect("決めたより多く呼ばれた")
+        }
+
+        fn now(&self) -> Instant {
+            self.clock
         }
     }
 
@@ -235,12 +261,13 @@ mod tests {
         };
         let short = Duration::from_millis(3);
         let mut poller = FakePoller::new(vec![Ok(PollFlags::empty()), Ok(PollFlags::empty())]);
+        let deadline = Some(poller.clock + short);
         wait(
             &mut poller,
             file.as_fd(),
             false,
             &mut waiting,
-            Some(short),
+            deadline,
             || None,
         );
         wait(
@@ -248,12 +275,74 @@ mod tests {
             file.as_fd(),
             true,
             &mut waiting,
-            Some(short),
+            deadline,
             || None,
         );
         assert_eq!(
             poller.calls,
             [(PollFlags::IN, Some(short)), (PollFlags::IN, Some(short))]
+        );
+    }
+
+    #[test]
+    fn eintr_counts_the_remaining_time_again_from_now() {
+        // 締切は 10 ms 先。poll は、4 ms 経ったところで EINTR で戻る形を 2 回くり返す。
+        let file = fd();
+        let mut poller = FakePoller::new(vec![
+            Err(Errno::INTR),
+            Err(Errno::INTR),
+            Err(Errno::INTR),
+            Ok(PollFlags::empty()),
+        ]);
+        poller.step = Duration::from_millis(4);
+        let deadline = Some(poller.clock + Duration::from_millis(10));
+        let mut waiting = implicit();
+        let waited = wait(
+            &mut poller,
+            file.as_fd(),
+            true,
+            &mut waiting,
+            deadline,
+            || None,
+        );
+        assert_eq!(waited, Waited::Ready(PollFlags::empty()));
+        // 残りは 10・6・2 ms と減り、締切を過ぎた後は 0(すぐ戻る)。同じ 10 ms でやり直さない。
+        let ms = Duration::from_millis;
+        assert_eq!(
+            poller.calls,
+            [
+                (PollFlags::IN, Some(ms(10))),
+                (PollFlags::IN, Some(ms(6))),
+                (PollFlags::IN, Some(ms(2))),
+                (PollFlags::IN, Some(ms(0))),
+            ]
+        );
+    }
+
+    #[test]
+    fn eintr_does_not_extend_the_retry_interval() {
+        let file = fd();
+        let mut poller = FakePoller::new(vec![
+            Err(Errno::INTR),
+            Err(Errno::INTR),
+            Ok(PollFlags::empty()),
+        ]);
+        poller.step = Duration::from_millis(4);
+        let mut waiting = Waiting {
+            mode: SendWait::Retry(DEFAULT_RETRY_INTERVAL),
+            explicit: true,
+        };
+        wait(&mut poller, file.as_fd(), false, &mut waiting, None, || {
+            None
+        });
+        let ms = Duration::from_millis;
+        assert_eq!(
+            poller.calls,
+            [
+                (PollFlags::IN, Some(ms(10))),
+                (PollFlags::IN, Some(ms(6))),
+                (PollFlags::IN, Some(ms(2))),
+            ]
         );
     }
 

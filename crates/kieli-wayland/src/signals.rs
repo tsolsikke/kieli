@@ -43,6 +43,26 @@ pub fn install() -> io::Result<()> {
     Ok(())
 }
 
+extern "C" fn ignore(_: libc::c_int) {}
+
+/// テストのときだけ使う:SIGUSR1 に、何もしない処理の関数を入れる(SA_RESTART は付けない)。
+///
+/// 終わりにしないシグナルで poll が EINTR で戻っても、止まったり空回りしたりしないことを確かめるため
+/// (`docs/stage2-design.md` の 4.4)。ふだんの起動では入れない(隠した起動の指定 `--test-noop-sigusr1` のときだけ)。
+pub fn install_noop_sigusr1() -> io::Result<()> {
+    // SAFETY: install と同じ。処理の関数は何もしない。
+    unsafe {
+        let mut action: libc::sigaction = std::mem::zeroed();
+        action.sa_sigaction = ignore as extern "C" fn(libc::c_int) as libc::sighandler_t;
+        action.sa_flags = 0;
+        libc::sigemptyset(&mut action.sa_mask);
+        if libc::sigaction(libc::SIGUSR1, &action, std::ptr::null_mut()) != 0 {
+            return Err(io::Error::last_os_error());
+        }
+    }
+    Ok(())
+}
+
 /// 終わるように頼むシグナルが届いたか。
 pub fn received() -> Option<StopSignal> {
     match RECEIVED.load(Ordering::SeqCst) {
