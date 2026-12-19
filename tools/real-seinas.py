@@ -2,7 +2,7 @@
 """本物の Seinas(入れ子)に kieli-wayland をつなぎ、第 2 段階の完了条件を確かめる。
 
 使い方:
-    python3 -I tools/real-seinas.py --seinas DIR [--kieli PATH] [--scenario passthrough|text-input|repeat|failures|gtk|foot|all]
+    python3 -I tools/real-seinas.py --seinas DIR [--kieli PATH] [--scenario passthrough|text-input|repeat|failures|c8|latency|gtk|foot|all]
 
 DIR は、Seinas のリポジトリを clone し、決まったコミットで次をビルドした所(Seinas の作業中のフォルダは使わない):
     cargo build --locked -p seinas-standalone -p seinas -p seinas-test-clients
@@ -24,7 +24,7 @@ passthrough(docs/stage2-design.md の 7 の 2-1):
     3. 緊急解除で kieli-wayland が終わり(終わりの値 13)、次のキーが直接届く
     4. kieli-wayland のログは決まった文だけ(C14 の最初の形)
 text-input(7 の 2-3。テスト用のアプリ test-client window --text-input で):
-    C12・C1・C2・C3・C6・C5(C8 は、テスト用のアプリに content_type の口ができてから)
+    C12・C1・C2・C3・C6・C5(C8 は c8 の場面)
 repeat(7 の 2-4。テスト用のアプリで。Seinas の repeat_info は 1 秒に 25 回、始めるまで 600 ms):
     a を押し続けると繰り返し、Backspace を押し続けると空で止まってアプリへ渡らない。左は繰り返さない。
     Shift を押しながら a を押し続け、途中で Shift を離すと、以後は「あ」になる(C9 の自動の部分)
@@ -33,6 +33,13 @@ failures(7 の 2-5。C7):
     アプリの未確定文字が消え、次のキーが直接届く。解除のすぐ後に手で起こし直すとつながる(unavailable が届くかを記録する)。
     入れ子の seinas を、控えた pid で止めると(SIGTERM。名前で探して止めない)、kieli-wayland は 13 で終わる。
     seinas と kieli-wayland を起こし直すと、また変換できる。
+c8(7 の 2-6。C8。Seinas の main の 764ee1b 以降のテスト用のアプリ。--content-type と content-type の行が要る):
+    kieli-wayland を先につないでから(後からつないだ IME には、Seinas が content_type を送らないため)、
+    パスワードの欄(password,hidden-text,sensitive-data)のアプリを起こす。ひらがなのモードでもキーがそのまま届き、
+    未確定文字が出ない。ふつうの欄に戻すと、ひらがなで変換して確定する。もう一度パスワードの欄にすると、直接入力に戻る。
+latency(7 の 2-6。C10。all には入れない):
+    キーを送ってから、アプリに届くまでの時間を、Kieli が無いとき・Kieli の直接入力のモード・ひらがなのモード
+    (未確定文字が届くまで)で 50 回ずつ測り、中央値などを出す。基準の値は運用者が決めるので、判定はしない。
 apps(7 の 2-3。本物の text-input-v3 対応アプリ。WSL に foot と gtk-4-examples が要る):
     gtk4-demo(entry_undo の入力欄):C1・C2・C6(Ctrl+A と Ctrl+Left)。アプリの WAYLAND_DEBUG の記録で届いた順を確かめ、
         画面(fake screen の dump)を PNG にして残す(作業用の場所の shots/)。
@@ -92,6 +99,8 @@ class Lines:
     def __init__(self, stream):
         self.queue = queue.Queue()
         self.all = []
+        # 読んだ時刻(単調時計)と行。遅れの測定(latency の場面)に使う。
+        self.stamps = []
         thread = threading.Thread(target=self._read, args=(stream,), daemon=True)
         thread.start()
 
@@ -99,6 +108,7 @@ class Lines:
         for raw in stream:
             line = raw.decode("utf-8", "replace").rstrip("\n")
             self.all.append(line)
+            self.stamps.append((time.monotonic(), line))
             self.queue.put(line)
 
     def nothing_for(self, seconds, pattern=r"window: key "):
@@ -230,14 +240,15 @@ class Bench:
         self.tap(KEY_F6)
         self.key(KEY_LEFT_ALT, False)
 
-    def window(self, title, mode):
+    def window(self, title, mode, *extra):
         process = self.start(
             f"test-client window {mode}({title})",
-            [str(self.bins / "test-client"), "window", mode, "--title", title],
+            [str(self.bins / "test-client"), "window", mode, "--title", title, *extra],
             dict(self.env, WAYLAND_DISPLAY=str(self.work / "seinas-0")),
             stdin=subprocess.PIPE, stdout=subprocess.PIPE, stderr=subprocess.DEVNULL,
         )
         lines = Lines(process.stdout)
+        lines.process = process
         lines.next_matching(r"window: drawn", f"{title} の描画")
         lines.next_matching(r"window: keyboard enter", f"{title} のフォーカス")
         return lines
@@ -579,6 +590,127 @@ def failures(bench, results):
     results.append(bench.log_check(logs))
 
 
+def say(lines, command):
+    """テスト用のアプリの標準入力へ、1 行の指示を送る。"""
+    lines.process.stdin.write(f"{command}\n".encode())
+    lines.process.stdin.flush()
+
+
+PASSWORD = "password,hidden-text,sensitive-data"
+
+
+def c8(bench, results):
+    """7 の 2-6(C8):パスワードの欄では直接入力になり、ふつうの欄に戻ると、元のモードで変換する。
+
+    Seinas は、IME が後からつないだときに、アプリが有効にした入力欄の content_type を IME へ送らない。そのため、
+    kieli-wayland を先につないでから、アプリを起こす。
+    """
+    bench.compositors()
+    bench.start_kieli()
+    bench.wait_ready()
+    p = bench.window("P", "--text-input", "--content-type", PASSWORD)
+    p.next_matching(r"window: text-input enter", "P の text-input enter")
+    time.sleep(0.3)
+    # ひらがなにしてから、パスワードの欄で打つ。キーはそのままアプリへ届き、未確定文字は出ない。
+    bench.tap(KEY_ZENKAKU_HANKAKU)
+    bench.tap(KEY_A, KEY_K)
+    lines = p.until(r"window: key 37 released$", "C8 のパスワードの欄の a と k")
+    direct = ["window: key 30 pressed", "window: key 30 released", "window: key 37 pressed"]
+    keys = [line for line in lines if line.startswith("window: key ")]
+    no_preedit = not any(line.startswith("window: preedit") for line in lines)
+    switch_consumed = not any(line.startswith("window: key 41 ") for line in lines)
+    results.append((f"[c8] パスワードの欄では、ひらがなのモードでも、キーがそのまま届き、未確定文字が出ない(届いたキー: {keys})",
+                    keys[:3] == direct and no_preedit and switch_consumed))
+    # ふつうの欄に戻すと、元のモード(ひらがな)で変換する。
+    say(p, "content-type normal")
+    p.next_matching(r"window: content-type 0 0$", "C8 のふつうの欄への切り替え")
+    time.sleep(0.3)
+    bench.tap(KEY_A)
+    p.next_matching(r"window: preedit あ$", "C8 のふつうの欄の「あ」")
+    bench.tap(KEY_ENTER)
+    p.next_matching(r"window: applied commit あ$", "C8 のふつうの欄の確定「あ」")
+    results.append(("[c8] ふつうの欄に戻すと、元のモード(ひらがな)で変換して確定する", True))
+    # もう一度パスワードの欄にすると、また直接入力になる。
+    say(p, f"content-type {PASSWORD}")
+    p.next_matching(r"window: content-type 192 8$", "C8 のパスワードの欄への切り替え")
+    time.sleep(0.3)
+    bench.tap(KEY_I)
+    lines = p.until(r"window: key 23 released$", "C8 の 2 度目のパスワードの欄の i")
+    again = "window: key 23 pressed" in lines and not any(line.startswith("window: preedit") for line in lines)
+    results.append(("[c8] もう一度パスワードの欄にすると、また直接入力になる", again))
+    results.append(bench.log_check(["kieli.log"]))
+
+
+def measure(bench, lines, press, pattern, after, count):
+    """キーを送ってから、pattern に合う行をアプリから読むまでの時間(ミリ秒)を count 回測る。after は 1 回ごとの後片付け。"""
+    samples = []
+    for _ in range(count):
+        start = len(lines.stamps)
+        sent = time.monotonic()
+        press()
+        lines.until(pattern, f"測定の {pattern}")
+        got = next(t for t, line in lines.stamps[start:] if re.match(pattern, line))
+        samples.append((got - sent) * 1000)
+        after()
+        time.sleep(0.05)
+    return samples
+
+
+def summary(samples):
+    ordered = sorted(samples)
+    pick = lambda q: ordered[min(len(ordered) - 1, int(q * len(ordered)))]
+    return (f"{len(ordered)} 回、中央値 {pick(0.5):.2f} ms、90 % 点 {pick(0.9):.2f} ms、"
+            f"最小 {ordered[0]:.2f} ms、最大 {ordered[-1]:.2f} ms")
+
+
+def latency(bench, results):
+    """7 の 2-6(C10):キーを送ってから、アプリに届くまでの時間。基準の値は運用者が決めるので、判定はしない。
+
+    測る時間は、この道具が親の seinas-standalone の標準入力へキーの行を書いた時刻から、テスト用のアプリが
+    標準出力に書いた行を、この道具が読んだ時刻まで。親と入れ子の 2 つのコンポジタと、パイプの読み書きを含む。
+    kieli-wayland の分(Seinas → Kieli → Seinas の 1 往復)は、同じ道具で測った「Kieli が無いとき」との差で見る。
+    """
+    count = 50
+    bench.compositors()
+    # IME がつながっていない間は、Seinas は text-input の enter を送らない(つないだ後に届く)。
+    a = bench.window("A", "--text-input")
+    time.sleep(0.3)
+
+    def tap_x():
+        bench.tap(KEY_X)
+
+    def released_x():
+        a.next_matching(r"window: key 45 released$", "X の解放")
+
+    # 1. kieli-wayland が無いとき:キーは Seinas からアプリへ直接届く。
+    without = measure(bench, a, tap_x, r"window: key 45 pressed$", released_x, count)
+    # 2. kieli-wayland があり、直接入力のモード:キーは Kieli を通り、virtual-keyboard で戻る。
+    bench.start_kieli()
+    bench.wait_ready()
+    a.next_matching(r"window: text-input enter", "kieli-wayland をつないだ後の text-input enter")
+    time.sleep(0.3)
+    through = measure(bench, a, tap_x, r"window: key 45 pressed$", released_x, count)
+    # 3. ひらがなのモード:a を押してから、未確定文字「あ」がアプリに届くまで。Esc で取り消してから次を測る。
+    bench.tap(KEY_ZENKAKU_HANKAKU)
+    time.sleep(0.3)
+
+    def tap_a():
+        bench.tap(KEY_A)
+
+    def cancel():
+        bench.tap(KEY_ESC)
+        a.next_matching(r"window: preedit ?$", "Esc の後の空の未確定文字")
+
+    preedit = measure(bench, a, tap_a, r"window: preedit あ$", cancel, count)
+    for name, samples in (("Kieli が無いときの、キーの押下", without),
+                          ("Kieli の直接入力のモードの、キーの押下(virtual-keyboard で戻る)", through),
+                          ("Kieli のひらがなのモードの、未確定文字「あ」", preedit)):
+        print(f"  [latency] {name}: {summary(samples)}")
+        print(f"    全部(ms): {' '.join(f'{v:.2f}' for v in samples)}")
+        results.append((f"[latency] {name}: {summary(samples)}", True))
+    results.append(bench.log_check(["kieli.log"]))
+
+
 def shot(bench, name):
     """fake screen の dump(PPM)を、作業用の場所の shots/ に PNG で残す。"""
     data = (bench.work / "screen.ppm").read_bytes()
@@ -751,7 +883,8 @@ def main():
     parser = argparse.ArgumentParser()
     parser.add_argument("--seinas", required=True, type=Path)
     parser.add_argument("--kieli", type=Path, default=ROOT / "target/debug/kieli-wayland")
-    parser.add_argument("--scenario", choices=["passthrough", "text-input", "repeat", "failures", "gtk", "foot", "all"],
+    parser.add_argument("--scenario", choices=["passthrough", "text-input", "repeat", "failures", "c8", "latency", "gtk", "foot",
+                                                   "all"],
                         default="all")
     args = parser.parse_args()
     seinas_dir = args.seinas.resolve()
@@ -760,9 +893,10 @@ def main():
     print(f"seinas: {git_head(seinas_dir)}({seinas_dir})")
 
     scenarios = {"passthrough": passthrough, "text-input": text_input, "repeat": repeat, "failures": failures,
-                 "gtk": gtk, "foot": foot}
+                 "c8": c8, "latency": latency, "gtk": gtk, "foot": foot}
     # all は、本物のアプリの場面を含まない(アプリを入れていない手元でも回せるように)。
-    names = ["passthrough", "text-input", "repeat", "failures"] if args.scenario == "all" else [args.scenario]
+    names = (["passthrough", "text-input", "repeat", "failures", "c8"] if args.scenario == "all"
+             else [args.scenario])
     results = []
     for name in names:
         bench = Bench(seinas_dir, kieli, name)
