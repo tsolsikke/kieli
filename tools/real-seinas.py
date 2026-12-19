@@ -2,7 +2,7 @@
 """本物の Seinas(入れ子)に kieli-wayland をつなぎ、第 2 段階の完了条件を確かめる。
 
 使い方:
-    python3 -I tools/real-seinas.py --seinas DIR [--kieli PATH] [--scenario passthrough|text-input|all]
+    python3 -I tools/real-seinas.py --seinas DIR [--kieli PATH] [--scenario passthrough|text-input|repeat|failures|gtk|foot|all]
 
 DIR は、Seinas のリポジトリを clone し、決まったコミットで次をビルドした所(Seinas の作業中のフォルダは使わない):
     cargo build --locked -p seinas-standalone -p seinas -p seinas-test-clients
@@ -28,6 +28,11 @@ text-input(7 の 2-3。テスト用のアプリ test-client window --text-input 
 repeat(7 の 2-4。テスト用のアプリで。Seinas の repeat_info は 1 秒に 25 回、始めるまで 600 ms):
     a を押し続けると繰り返し、Backspace を押し続けると空で止まってアプリへ渡らない。左は繰り返さない。
     Shift を押しながら a を押し続け、途中で Shift を離すと、以後は「あ」になる(C9 の自動の部分)
+failures(7 の 2-5。C7):
+    未確定文字があり、キーを押し続けて繰り返している間に緊急解除すると、kieli-wayland は終わりの値 13 ですぐ終わり、
+    アプリの未確定文字が消え、次のキーが直接届く。解除のすぐ後に手で起こし直すとつながる(unavailable が届くかを記録する)。
+    入れ子の seinas を、控えた pid で止めると(SIGTERM。名前で探して止めない)、kieli-wayland は 13 で終わる。
+    seinas と kieli-wayland を起こし直すと、また変換できる。
 apps(7 の 2-3。本物の text-input-v3 対応アプリ。WSL に foot と gtk-4-examples が要る):
     gtk4-demo(entry_undo の入力欄):C1・C2・C6(Ctrl+A と Ctrl+Left)。アプリの WAYLAND_DEBUG の記録で届いた順を確かめ、
         画面(fake screen の dump)を PNG にして残す(作業用の場所の shots/)。
@@ -193,13 +198,20 @@ class Bench:
             self.env, stdin=subprocess.PIPE, stderr=open(self.work / "parent.log", "wb"),
         )
         wait_until(lambda: (self.work / "wl").exists(), "親のソケット")
-        self.start(
+        self.start_nested()
+
+    def start_nested(self, log="nested.log"):
+        """入れ子の seinas を起こし、ソケットができるまで待つ。止めるときのために、起こしたプロセスを控える。"""
+        self.nested = self.start(
             "seinas(入れ子)",
             [str(self.bins / "seinas"), "--fonts", str(self.fonts)],
             dict(self.env, WAYLAND_DISPLAY=str(self.work / "wl")),
-            stderr=open(self.work / "nested.log", "wb"),
+            stderr=open(self.work / log, "wb"),
         )
-        wait_until(lambda: (self.work / "seinas-0").exists() and (self.work / "seinas-0-ime").exists(),
+        # 前の seinas を止めた後は、ソケットのファイルが残る(新しい seinas が同じ名前を取り直す)。ファイルがあるだけでは
+        # 待ち受けているか分からないので、入れ子のログの「最初のフレーム」の行を待つ。
+        wait_until(lambda: (self.work / "seinas-0").exists() and (self.work / "seinas-0-ime").exists()
+                   and b"presented the first frame" in (self.work / log).read_bytes(),
                    "入れ子のソケット")
 
     def key(self, code, pressed):
@@ -230,8 +242,8 @@ class Bench:
         lines.next_matching(r"window: keyboard enter", f"{title} のフォーカス")
         return lines
 
-    def start_kieli(self, name="kieli-wayland", log="kieli.log"):
-        ime_env = dict(self.env, WAYLAND_DISPLAY=str(self.work / "seinas-0-ime"))
+    def start_kieli(self, name="kieli-wayland", log="kieli.log", extra_env=None):
+        ime_env = dict(self.env, WAYLAND_DISPLAY=str(self.work / "seinas-0-ime"), **(extra_env or {}))
         return self.start(name, [str(self.kieli)], ime_env, stderr=open(self.work / log, "wb"))
 
     def wait_ready(self, log="kieli.log"):
@@ -462,6 +474,111 @@ def repeat(bench, results):
     results.append((f"[repeat] Shift を離すと、以後の繰り返しは「あ」になる(最後の未確定文字 {last!r})", switched))
 
 
+def emergency_release(bench):
+    for code in (KEY_LEFT_ALT, KEY_LEFT_SHIFT, KEY_F12):
+        bench.key(code, True)
+    for code in (KEY_F12, KEY_LEFT_SHIFT, KEY_LEFT_ALT):
+        bench.key(code, False)
+
+
+def failures(bench, results):
+    """7 の 2-5(C7):緊急解除と、入れ子の seinas の再起動。"""
+    bench.compositors()
+    a = bench.window("A", "--text-input")
+    first = bench.start_kieli()
+    bench.wait_ready()
+    a.next_matching(r"window: text-input enter", "A の text-input enter")
+    time.sleep(0.3)
+    bench.tap(KEY_ZENKAKU_HANKAKU)
+
+    # 1. 未確定文字があり、a を押し続けて繰り返している間に、緊急解除する。
+    bench.tap(KEY_K)
+    a.next_matching(r"window: preedit ｋ$", "解除の前の「ｋ」")
+    bench.key(KEY_A, True)
+    a.next_matching(r"window: preedit かあ+$", "解除の前の繰り返し")
+    released_at = time.monotonic()
+    emergency_release(bench)
+    code = first.wait(timeout=WAIT)
+    took = time.monotonic() - released_at
+    a.until(r"window: reset preedit$", "解除の後のアプリの未確定文字の取り消し")
+    results.append((f"[failures] 未確定文字と繰り返しがあるときの緊急解除で、終わりの値 {code} で {took:.2f} 秒で終わり、"
+                    "アプリの未確定文字が消える", code == 13 and took < 2.0))
+    # 押し続けていた a を離す。押下はアプリに届いていないので、どう届くかを記録する。
+    bench.key(KEY_A, False)
+    after = a.until_quiet(0.5)
+    print(f"  解除の後に a を離したときに、A に届いた行: {after}")
+    bench.tap(KEY_X)
+    lines = a.until(r"window: key 45 released$", "解除の後の X")
+    paired = "window: key 45 pressed" in lines
+    no_preedit = not any(line.startswith("window: preedit") and line != "window: preedit " for line in after + lines)
+    results.append(("[failures] 解除の後は、次のキーが直接届き(押下と解放の組)、未確定文字が出ない", paired and no_preedit))
+
+    # 2. 解除のすぐ後に、つなぎ直す(手で起こし直す形)。unavailable が届くかを記録する。
+    tries = []
+    second = None
+    for attempt in range(5):
+        log = f"kieli-again-{attempt}.log"
+        process = bench.start_kieli(f"kieli-wayland(つなぎ直し {attempt + 1} 回目)", log)
+        deadline = time.monotonic() + WAIT
+        while time.monotonic() < deadline:
+            if process.poll() is not None or b"the input method is ready" in (bench.work / log).read_bytes():
+                break
+            time.sleep(0.05)
+        if process.poll() is None:
+            tries.append("ready")
+            second = (process, log)
+            break
+        tries.append(f"終わりの値 {process.returncode}")
+        time.sleep(0.5)
+    print(f"  解除の後のつなぎ直し: {tries}")
+    results.append((f"[failures] 解除の後に手で起こし直すと、つながる(試した結果: {tries})", second is not None))
+    if second is None:
+        return
+    a.next_matching(r"window: text-input enter", "つなぎ直した後の A の text-input enter")
+    time.sleep(0.3)
+    # 新しい kieli-wayland は、直接入力のモードから始まる(未確定文字もモードも持ち越さない)。
+    bench.tap(KEY_A)
+    a.next_matching(r"window: key 30 released$", "つなぎ直した後の直接入力の a")
+    bench.tap(KEY_ZENKAKU_HANKAKU, KEY_K, KEY_A, KEY_ENTER)
+    a.next_matching(r"window: applied commit か$", "つなぎ直した後の確定「か」")
+    results.append(("[failures] つなぎ直した後は、直接入力から始まり、変換して確定できる", True))
+
+    # 3. 入れ子の seinas を、控えた pid で止める(Seinas が落ちたときのまね)。
+    nested = bench.nested
+    print(f"止める: seinas(入れ子)(pid {nested.pid}。控えた pid へ SIGTERM)")
+    os.kill(nested.pid, signal.SIGTERM)
+    nested.wait(timeout=WAIT)
+    print(f"止めた: seinas(入れ子)(pid {nested.pid}、終わりの値 {nested.returncode})")
+    code = second[0].wait(timeout=WAIT)
+    results.append((f"[failures] seinas が止まると、kieli-wayland は終わりの値 {code} で終わる", code == 13))
+    left = [name for name in ("seinas-0", "seinas-0-ime") if (bench.work / name).exists()]
+    print(f"  止めた後に残ったソケット: {left}")
+
+    # 4. seinas を起こし直し、kieli-wayland を手で起こし直すと、また変換できる。
+    #    この kieli-wayland は WAYLAND_DEBUG=1 で起こし、通信の中身がログに出ないことも見る(C14)。
+    bench.start_nested("nested-again.log")
+    a2 = bench.window("A2", "--text-input")
+    third = bench.start_kieli("kieli-wayland(再起動の後。WAYLAND_DEBUG=1)", "kieli-restart.log",
+                              {"WAYLAND_DEBUG": "1"})
+    bench.wait_ready("kieli-restart.log")
+    a2.next_matching(r"window: text-input enter", "再起動の後の A2 の text-input enter")
+    time.sleep(0.3)
+    bench.tap(KEY_ZENKAKU_HANKAKU, KEY_K, KEY_A)
+    a2.next_matching(r"window: preedit か$", "再起動の後の「か」")
+    bench.tap(KEY_ENTER)
+    a2.next_matching(r"window: applied commit か$", "再起動の後の確定「か」")
+    results.append(("[failures] seinas を起こし直し、kieli-wayland を手で起こし直すと、また変換できる", True))
+    third.terminate()
+    third.wait(timeout=WAIT)
+    text = (bench.work / "kieli-restart.log").read_text()
+    removed = "WAYLAND_DEBUG was set and has been removed" in text
+    secret = any(word in text for word in ("か", "ｋ", "wl_", "preedit"))
+    results.append((f"[failures] WAYLAND_DEBUG=1 で起こしても、通信の中身がログに出ず、外したことの 1 行が出る"
+                    f"({len(text.splitlines())} 行)", removed and not secret))
+    logs = ["kieli.log", "kieli-restart.log"] + [f"kieli-again-{i}.log" for i in range(len(tries))]
+    results.append(bench.log_check(logs))
+
+
 def shot(bench, name):
     """fake screen の dump(PPM)を、作業用の場所の shots/ に PNG で残す。"""
     data = (bench.work / "screen.ppm").read_bytes()
@@ -634,7 +751,7 @@ def main():
     parser = argparse.ArgumentParser()
     parser.add_argument("--seinas", required=True, type=Path)
     parser.add_argument("--kieli", type=Path, default=ROOT / "target/debug/kieli-wayland")
-    parser.add_argument("--scenario", choices=["passthrough", "text-input", "repeat", "gtk", "foot", "all"],
+    parser.add_argument("--scenario", choices=["passthrough", "text-input", "repeat", "failures", "gtk", "foot", "all"],
                         default="all")
     args = parser.parse_args()
     seinas_dir = args.seinas.resolve()
@@ -642,9 +759,10 @@ def main():
     print(f"kieli: {git_head(ROOT)}(作業ツリーの変更は {'あり' if dirty(ROOT) else 'なし'})、kieli-wayland: {kieli}")
     print(f"seinas: {git_head(seinas_dir)}({seinas_dir})")
 
-    scenarios = {"passthrough": passthrough, "text-input": text_input, "repeat": repeat, "gtk": gtk, "foot": foot}
+    scenarios = {"passthrough": passthrough, "text-input": text_input, "repeat": repeat, "failures": failures,
+                 "gtk": gtk, "foot": foot}
     # all は、本物のアプリの場面を含まない(アプリを入れていない手元でも回せるように)。
-    names = ["passthrough", "text-input", "repeat"] if args.scenario == "all" else [args.scenario]
+    names = ["passthrough", "text-input", "repeat", "failures"] if args.scenario == "all" else [args.scenario]
     results = []
     for name in names:
         bench = Bench(seinas_dir, kieli, name)
