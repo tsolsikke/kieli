@@ -377,7 +377,7 @@ WSL(Ubuntu 24.04.5)には、どれも入っていません(2026-11-04 に `apt-c
 
 ### 8.4 そのほか
 
-- Smithay 0.7.0 が grab へ渡す keymap の一時ファイルは、ZeikOS では作れないおそれがある(O_TMPFILE が無い。[zreq] の「一時ファイル」の行で、2026-10-12 の ZeikOS で確かめた古い値。今の ZeikOS では確かめていないので推測)。Seinas の側の課題で、Kieli は届いた fd を `pread` で読むだけ(2.4。ZeikOS の `pread64` は、ZeikOS の側で足す予定)。
+- Smithay 0.7.0 が grab へ渡す keymap の一時ファイルは、ZeikOS では作れないおそれがある(O_TMPFILE が無い。[zreq] の「一時ファイル」の行で、2026-10-12 の ZeikOS で確かめた古い値。今の ZeikOS では確かめていないので推測)。Seinas の側の課題で、Kieli は届いた fd を `pread` で読むだけ(2.3。ZeikOS の `pread64` は、ZeikOS の側で足す予定)。
 
 ## 9. 決定(2026-11-04)
 

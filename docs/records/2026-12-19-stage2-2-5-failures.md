@@ -17,7 +17,7 @@
 | 見つけたこと | 直し方 | テストと壊し方 |
 | --- | --- | --- |
 | 繰り返しの間隔(20 ms)より短い間隔で、終わりにしないシグナルが届き続けると、キーの繰り返しが止まる(1 秒で 0 回)。poll が EINTR で戻るたびに、同じ残りの時間でやり直していた | 締切の時刻を渡し、やり直すたびに残りを数え直す。retry の 10 ms の期限も同じ形にした(設計文書の 4.4) | `signals_that_do_not_stop_the_ime_do_not_starve_the_repeat`、`wait.rs` のユニットテスト 2 つ。壊し方 `eintr_stale` |
-| 名乗る大きさが fd の中身より大きい keymap が届くと、ログを出さずにシグナルで落ちる(mmap で、ファイルの終わりより先のページを読むため。SIGBUS と推測) | mmap をやめて `pread` だけで読み、足りなければ決まった文を出して終わりの値 14 で終わる。大きさの上限は 1 MiB(設計文書の 2.4) | `a_keymap_larger_than_its_file_ends_the_ime_without_a_crash`、`a_keymap_over_the_limit_ends_the_ime_and_one_at_the_limit_is_taken`。壊し方 `keymap_mmap` |
+| 名乗る大きさが fd の中身より大きい keymap が届くと、ログを出さずにシグナルで落ちる(mmap で、ファイルの終わりより先のページを読むため。SIGBUS と推測) | mmap をやめて `pread` だけで読み、足りなければ決まった文を出して終わりの値 14 で終わる。大きさの上限は 1 MiB(設計文書の 2.3) | `a_keymap_larger_than_its_file_ends_the_ime_without_a_crash`、`a_keymap_over_the_limit_ends_the_ime_and_one_at_the_limit_is_taken`。壊し方 `keymap_mmap` |
 | `WAYLAND_DEBUG=1` で起こすと、wayland-backend が、未確定文字・確定した文字を含む通信を標準エラーへ出す | main の最初の文で `WAYLAND_DEBUG` を外し、外したことだけを決まった文で 1 行出す(設計文書の C14) | `the_log_has_no_input_even_with_wayland_debug`、`without_wayland_debug_nothing_is_said_about_it`、`the_ime_runs_on_a_single_thread`。壊し方 `wayland_debug` |
 
 ## 偽のコンポジタのテスト(`crates/kieli-wayland/tests/failures.rs`)

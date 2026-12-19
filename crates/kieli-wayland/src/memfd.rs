@@ -2,7 +2,7 @@
 //!
 //! virtual-keyboard へ渡す keymap は、Kieli が自分で作った memfd に書く。memfd へは `write()` を使わず、
 //! `ftruncate` で要る長さを取ってから `mmap` で書く(ZeikOS では memfd への `write()` が EBADF になるため。
-//! `docs/stage2-design.md` の 2.4・8.1)。grab で届いた fd は `pread` で読むだけで(mmap しない)、送り返さない。
+//! `docs/stage2-design.md` の 2.4・8.1)。grab で届いた fd は `pread` で読むだけで(mmap しない。2.3)、送り返さない。
 
 use std::fs::File;
 use std::io;
@@ -20,7 +20,7 @@ pub const MAX_KEYMAP_BYTES: usize = 1024 * 1024;
 ///
 /// mmap はせず、`pread`(`read_exact_at`)だけで読む。送り手が名乗る大きさがファイルより大きいときや、読む間に
 /// ファイルを縮めたときに、mmap では SIGBUS で落ちるが、`pread` なら足りないという誤りで返る(`docs/stage2-design.md`
-/// の 2.4)。大きさが 0 か、[`MAX_KEYMAP_BYTES`] を越えるときは、読む前に断る(バイト列を取る前に)。
+/// の 2.3)。大きさが 0 か、[`MAX_KEYMAP_BYTES`] を越えるときは、読む前に断る(バイト列を取る前に)。
 /// ZeikOS では `pread64` が要る(今の ZeikOS では ENOSYS になる)。
 pub fn read_keymap(fd: OwnedFd, size: usize) -> io::Result<Vec<u8>> {
     if size == 0 {
