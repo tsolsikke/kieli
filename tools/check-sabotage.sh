@@ -116,6 +116,27 @@ sabotage_eintr_stale() {
     sed -i 's|remaining(until, poller.now());$|remaining(until, started);|' "$wait"
     grep -q 'remaining(until, started);' "$wait"
 }
+# grab で届いた keymap を、pread でなく mmap で読む形に戻す(名乗る大きさがファイルより大きいと、SIGBUS で落ちる)。
+sabotage_keymap_mmap() {
+    memfd=crates/kieli-wayland/src/memfd.rs
+    # pread の前に、mmap で読む(使わない import を出さないため、pread の行は残す)。
+    sed -i 's|^    File::from(fd).read_exact_at(&mut bytes, 0)?;$|    read_by_mmap(\&fd, \&mut bytes)?;\n&|' "$memfd"
+    cat > "$work/snippet" <<'SNIPPET'
+fn read_by_mmap(fd: &OwnedFd, bytes: &mut [u8]) -> io::Result<()> {
+    // SAFETY: 壊し方。読むだけのマッピングを作り、写したらすぐ外す。
+    unsafe {
+        let map = rustix::mm::mmap(ptr::null_mut(), bytes.len(), ProtFlags::READ, MapFlags::PRIVATE, fd, 0)?;
+        ptr::copy_nonoverlapping(map.cast::<u8>(), bytes.as_mut_ptr(), bytes.len());
+        rustix::mm::munmap(map, bytes.len())?;
+    }
+    Ok(())
+}
+SNIPPET
+    awk -v file="$work/snippet" '/^#\[cfg\(test\)\]$/ { while ((getline line < file) > 0) print line; print "" } { print }' "$memfd" > "$memfd.new"
+    mv "$memfd.new" "$memfd"
+    cargo fmt --all
+    grep -q 'read_by_mmap(&fd, &mut bytes)?;' "$memfd"
+}
 # 押したことを覚えていないキーの「離した」も、アプリへ渡す(配り先を見ない)。
 sabotage_release_leak() {
     sed -i 's|self.pressed.remove(&key)$|self.pressed.remove(\&key).or(Some(Route::Application))|' crates/kieli-wayland/src/routes.rs
@@ -137,6 +158,7 @@ try release_leak "test"
 try repeat_stale "test"
 try repeat_spin "test"
 try eintr_stale "test"
+try keymap_mmap "test"
 export KIELI_NO_STD_TARGET=no-such-target-none
 try target_missing "no_std"
 unset KIELI_NO_STD_TARGET

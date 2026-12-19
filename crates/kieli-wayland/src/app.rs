@@ -73,6 +73,15 @@ impl Default for Options {
     }
 }
 
+/// keymap を読めなかったときのログの文。`pread` が無い(ENOSYS)ときは、それと分かる文にする。
+fn unreadable_keymap_message(error: &io::Error) -> Message {
+    if error.raw_os_error() == Some(libc::ENOSYS) {
+        Message::KeymapPreadUnsupported
+    } else {
+        Message::KeymapUnreadable
+    }
+}
+
 /// 要求の大きさ(バイト。Wayland のメッセージの頭の 8 バイトと、fd でない引数 1 つにつき 4 バイト)。
 const KEY_REQUEST_BYTES: usize = 8 + 3 * 4;
 const MODIFIERS_REQUEST_BYTES: usize = 8 + 4 * 4;
@@ -214,7 +223,10 @@ impl State {
         let bytes = match memfd::read_keymap(fd, size as usize) {
             Ok(bytes) => bytes,
             Err(error) => {
-                log_io(Message::KeymapUnreadable, &error);
+                match unreadable_keymap_message(&error) {
+                    Message::KeymapUnreadable => log_io(Message::KeymapUnreadable, &error),
+                    message => log(message),
+                }
                 self.finish(Exit::Failure);
                 return;
             }
@@ -638,3 +650,19 @@ wayland_client::delegate_noop!(State: ignore WlSeat);
 wayland_client::delegate_noop!(State: ZwpInputMethodManagerV2);
 wayland_client::delegate_noop!(State: ZwpVirtualKeyboardManagerV1);
 wayland_client::delegate_noop!(State: ZwpVirtualKeyboardV1);
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn a_missing_pread_has_its_own_message() {
+        let enosys = io::Error::from_raw_os_error(libc::ENOSYS);
+        assert_eq!(
+            unreadable_keymap_message(&enosys),
+            Message::KeymapPreadUnsupported
+        );
+        let short = io::Error::from(io::ErrorKind::UnexpectedEof);
+        assert_eq!(unreadable_keymap_message(&short), Message::KeymapUnreadable);
+    }
+}

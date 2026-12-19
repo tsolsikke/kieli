@@ -8,6 +8,8 @@ mod fake;
 use std::thread;
 use std::time::{Duration, Instant};
 
+use kieli_wayland::memfd::MAX_KEYMAP_BYTES;
+
 use fake::{Config, Fake, Kieli, Order, Seen, assert_only_known_messages, wait_exit};
 
 const KEY_A: u32 = 30;
@@ -143,6 +145,40 @@ fn a_keymap_not_in_the_xkb_format_ends_the_ime() {
 fn an_empty_keymap_ends_the_ime() {
     let (fake, kieli) = start("keymap-empty", &[]);
     fake.order(Order::KeymapRaw(FORMAT_XKB_V1, b"x".to_vec(), 0));
+    expect_failure(kieli, "cannot read the keymap");
+}
+
+#[test]
+fn a_keymap_larger_than_its_file_ends_the_ime_without_a_crash() {
+    // 名乗る大きさが fd の中身より大きい(上限の 1 MiB より小さい)。mmap で読むと、ファイルの終わりより先の
+    // ページで SIGBUS になる。pread で読めば、足りないという誤りになる。
+    let (fake, kieli) = start("keymap-short", &[]);
+    let bytes = fake::keymap_bytes("jp106", "jp");
+    let size = (bytes.len() + 64 * 1024) as u32;
+    assert!(size as usize <= MAX_KEYMAP_BYTES);
+    fake.order(Order::KeymapRaw(FORMAT_XKB_V1, bytes, size));
+    expect_failure(kieli, "cannot read the keymap");
+}
+
+/// 本物の keymap の後ろを NUL で埋めて、`len` バイトにする(XKB は、初めの NUL までを読む)。
+fn padded_keymap(len: usize) -> Vec<u8> {
+    let mut bytes = fake::keymap_bytes("jp106", "jp");
+    bytes.resize(len, 0);
+    bytes
+}
+
+#[test]
+fn a_keymap_over_the_limit_ends_the_ime_and_one_at_the_limit_is_taken() {
+    // 上限ちょうど(1 MiB)は受け取り、virtual-keyboard へ渡す。
+    let (fake, kieli) = start("keymap-limit", &[]);
+    let bytes = padded_keymap(MAX_KEYMAP_BYTES);
+    let size = bytes.len() as u32;
+    fake.order(Order::KeymapRaw(FORMAT_XKB_V1, bytes.clone(), size));
+    assert_eq!(fake.next(), Seen::VirtualKeymap(bytes));
+    // 上限を 1 バイト越えるものは、中身が正しくても、読む前に断る。
+    let bytes = padded_keymap(MAX_KEYMAP_BYTES + 1);
+    let size = bytes.len() as u32;
+    fake.order(Order::KeymapRaw(FORMAT_XKB_V1, bytes, size));
     expect_failure(kieli, "cannot read the keymap");
 }
 

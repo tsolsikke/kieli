@@ -31,6 +31,8 @@ pub enum Message {
     KeymapNotXkb,
     /// grab で届いた keymap を読めない。
     KeymapUnreadable,
+    /// grab で届いた keymap を、`pread` が無いので読めない(ENOSYS。今の ZeikOS)。
+    KeymapPreadUnsupported,
     /// grab で届いた keymap を、XKB で解釈できない。
     KeymapRejected,
     /// virtual-keyboard へ渡す keymap の memfd を作れない。
@@ -59,7 +61,7 @@ pub enum Message {
 
 impl Message {
     /// 出せる文の全部(テストで、ログの行がこの中のどれかであることを確かめる)。
-    pub const ALL: [Message; 23] = [
+    pub const ALL: [Message; 24] = [
         Message::Connected,
         Message::Ready,
         Message::CannotConnect,
@@ -71,6 +73,7 @@ impl Message {
         Message::ProtocolError,
         Message::KeymapNotXkb,
         Message::KeymapUnreadable,
+        Message::KeymapPreadUnsupported,
         Message::KeymapRejected,
         Message::KeymapCopyFailed,
         Message::NoSwitchKeys,
@@ -103,6 +106,9 @@ impl Message {
             Message::ProtocolError => "the compositor sent a protocol error",
             Message::KeymapNotXkb => "the keymap is not in the xkb format",
             Message::KeymapUnreadable => "cannot read the keymap",
+            Message::KeymapPreadUnsupported => {
+                "the keymap could not be read: pread is not supported"
+            }
             Message::KeymapRejected => "xkbcommon cannot compile the keymap",
             Message::KeymapCopyFailed => "cannot make the keymap for the virtual keyboard",
             Message::NoSwitchKeys => "no key in the keymap switches the input mode",

@@ -85,7 +85,7 @@ grab の `key` イベント(serial、時刻、evdev のキーの番号、押し�
 
 ### 2.3 keymap の扱い(XKB)
 
-- grab の `keymap` イベントで、形式(xkb_v1)・fd・大きさが届く。fd は読むだけで mmap(PROT_READ、MAP_PRIVATE)し、XKB の keymap を作る。Seinas の既定の keymap は、layout `jp`、model `jp106`(設定で `us` などに変えられる)[ADR4] 1.12。
+- grab の `keymap` イベントで、形式(xkb_v1)・fd・大きさが届く。fd は読むだけで、XKB の keymap を作る。届いた fd は mmap せず、`pread` で読む(SIGBUS を形として起こさないため。名乗る大きさがファイルより大きいときや、読む間に送り手がファイルを縮めたときに、mmap では SIGBUS で落ちるが、`pread` なら足りないという誤りで返る)。名乗る大きさの上限は 1 MiB で、0 か上限を越えるときは、読む前に(バイト列を取る前に)断る。足りないとき・`pread` が失敗したときは、ログに決まった文を出して終わる(終わりの値 14)。`pread` が無い(ENOSYS)ときは、それと分かる文にする。ZeikOS では `pread64` が要る(今の ZeikOS では ENOSYS。ZeikOS の側で足す予定)。Seinas の既定の keymap は、layout `jp`、model `jp106`(設定で `us` などに変えられる)[ADR4] 1.12。
 - keymap が替わったら(grab に新しい `keymap` が届いたら)、XKB の状態を作り直し、virtual-keyboard にも新しい keymap を送る。ただし、Smithay 0.7.0 は、keymap が替わっても grab へは送らない(上流の 8a270232 で直った。Seinas は、Kieli の第 2 段階の前に取り込む候補としている)[patches]「取り込む候補」。取り込むまでは、入れ子の構成で親の keymap に置き換わると、Kieli は古い keymap のままキーを読む。
 - keysym から `Event` への対応(切り替えのキーは 9 の決定 7。判定は、受け取った keymap の keysym で行う):
 
@@ -377,7 +377,7 @@ WSL(Ubuntu 24.04.5)には、どれも入っていません(2026-11-04 に `apt-c
 
 ### 8.4 そのほか
 
-- Smithay 0.7.0 が grab へ渡す keymap の一時ファイルは、ZeikOS では作れないおそれがある(O_TMPFILE が無い。[zreq] の「一時ファイル」の行で、2026-10-12 の ZeikOS で確かめた古い値。今の ZeikOS では確かめていないので推測)。Seinas の側の課題で、Kieli は届いた fd を読むだけ(mmap で読めなければ、read で読む形にしておく)。
+- Smithay 0.7.0 が grab へ渡す keymap の一時ファイルは、ZeikOS では作れないおそれがある(O_TMPFILE が無い。[zreq] の「一時ファイル」の行で、2026-10-12 の ZeikOS で確かめた古い値。今の ZeikOS では確かめていないので推測)。Seinas の側の課題で、Kieli は届いた fd を `pread` で読むだけ(2.4。ZeikOS の `pread64` は、ZeikOS の側で足す予定)。
 
 ## 9. 決定(2026-11-04)
 
