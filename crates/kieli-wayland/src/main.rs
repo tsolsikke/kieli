@@ -8,6 +8,7 @@ use std::process::ExitCode;
 
 use kieli_wayland::app::{self, DEFAULT_RETRY_INTERVAL, Options, SendWait};
 use kieli_wayland::exit::Exit;
+use kieli_wayland::log::{Message, log};
 use kieli_wayland::switch::SwitchKeys;
 
 const USAGE: &str = "使い方: kieli-wayland [--switch-keys FILE | --no-switch-keys] [--send-wait pollout|retry]
@@ -23,6 +24,10 @@ WAYLAND_DISPLAY のコンポジタに、IME としてつなぎます。
 ほかの配列(us など)には既定がありません。";
 
 fn main() -> ExitCode {
+    // 何よりも先に、WAYLAND_DEBUG を外す(docs/stage2-design.md の 6 の C14)。
+    if remove_wayland_debug() {
+        log(Message::WaylandDebugRemoved);
+    }
     let options = match parse_args(std::env::args().skip(1)) {
         Ok(Some(options)) => options,
         Ok(None) => {
@@ -35,6 +40,27 @@ fn main() -> ExitCode {
         }
     };
     ExitCode::from(app::run(options).code())
+}
+
+/// 自分の環境に `WAYLAND_DEBUG` があれば外し、外したら true を返す。
+///
+/// wayland-backend(0.3.17 の Rust の実装)は、接続を作るとき(`Connection::connect_to_env` の中の
+/// `InnerBackend::connect`)に `WAYLAND_DEBUG` を 1 度だけ読み、`1` か `client` なら、送ったものと届いたもの
+/// (未確定文字・確定した文字を含む)を標準エラーへ出す。log の機能を有効にしても止まらない。
+/// そのため、接続を作る前に外す。値は見ない・出さない(`0` などの、出さない値でも外す)。
+fn remove_wayland_debug() -> bool {
+    if std::env::var_os("WAYLAND_DEBUG").is_none() {
+        return false;
+    }
+    // SAFETY: 環境を変えてよいのは、ほかのスレッドが環境を読み書きしないときだけ。これを呼ぶのは main の最初の文で、
+    // この時点では、プロセスのスレッドはメインのスレッドだけである。
+    // - Rust の std は、main より前にスレッドを作らない。
+    // - kieli-wayland と kieli-core には、スレッドを作る所が無い(std::thread を使っていない)。
+    // - 依存の crate(wayland-client・wayland-backend・xkbcommon・rustix・libc など)に、main より前に走る初期化
+    //   (ctor・init_array)は無い(2026-12-19 に、cargo tree と各 crate のソースで確かめた)。
+    // - ログの設定・シグナルの処理・Wayland の接続は、どれもこれより後で、スレッドを作らない。
+    unsafe { std::env::remove_var("WAYLAND_DEBUG") };
+    true
 }
 
 /// 起動のオプションを読む。`--help` なら `None`。

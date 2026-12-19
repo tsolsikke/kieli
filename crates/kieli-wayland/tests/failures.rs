@@ -276,7 +276,7 @@ fn the_noop_signal_option_is_hidden_from_the_usage() {
 
 /// 打った文字・未確定文字・確定した文字が、ログに出ないことを確かめる。
 /// `WAYLAND_DEBUG` を付けても(通信の中身を出す、ライブラリの機能)、出ないこと。
-fn no_input_in_the_log(name: &str, envs: &[(&str, &str)]) {
+fn no_input_in_the_log(name: &str, envs: &[(&str, &str)]) -> String {
     let (fake, kieli) = start_with(name, &[], envs);
     // 直接入力のモードの k(アプリへ渡る)。
     tap(&fake, KEY_K);
@@ -304,6 +304,7 @@ fn no_input_in_the_log(name: &str, envs: &[(&str, &str)]) {
         );
     }
     assert_only_known_messages(&stderr);
+    stderr
 }
 
 #[test]
@@ -311,8 +312,43 @@ fn the_log_has_no_keys_preedit_or_committed_text() {
     no_input_in_the_log("log-secret", &[]);
 }
 
+const DEBUG_REMOVED: &str =
+    "WAYLAND_DEBUG was set and has been removed so that input does not reach the log";
+
 #[test]
-#[ignore = "WAYLAND_DEBUG の扱いの判断待ち(2026-12-19)"]
 fn the_log_has_no_input_even_with_wayland_debug() {
-    no_input_in_the_log("log-secret-debug", &[("WAYLAND_DEBUG", "1")]);
+    for value in ["1", "client"] {
+        let stderr = no_input_in_the_log("log-secret-debug", &[("WAYLAND_DEBUG", value)]);
+        // 外したことの 1 行が、ちょうど 1 回、最初に出る。通信の行(wl_ で始まるオブジェクトの名前)は出ない。
+        let lines: Vec<&str> = stderr.lines().collect();
+        assert_eq!(
+            lines[0],
+            format!("kieli-wayland: {DEBUG_REMOVED}"),
+            "{stderr}"
+        );
+        assert_eq!(
+            lines
+                .iter()
+                .filter(|line| line.contains(DEBUG_REMOVED))
+                .count(),
+            1,
+            "{stderr}"
+        );
+        assert!(!stderr.contains("wl_"), "{stderr}");
+    }
+}
+
+#[test]
+fn without_wayland_debug_nothing_is_said_about_it() {
+    let stderr = no_input_in_the_log("log-no-debug", &[]);
+    assert!(!stderr.contains("WAYLAND_DEBUG"), "{stderr}");
+}
+
+#[test]
+fn the_ime_runs_on_a_single_thread() {
+    // WAYLAND_DEBUG を外す所(main の最初)の前提:kieli-wayland は、スレッドを作らない。動いている間の数で確かめる。
+    let (fake, kieli) = start("one-thread", &[]);
+    let status = std::fs::read_to_string(format!("/proc/{}/status", kieli.pid())).unwrap();
+    assert!(status.lines().any(|line| line == "Threads:\t1"), "{status}");
+    disconnect_and_check(fake, kieli);
 }

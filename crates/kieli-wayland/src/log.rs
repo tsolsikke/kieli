@@ -51,6 +51,8 @@ pub enum Message {
     PollOutUnsupported,
     /// grab で届いた `repeat_info` の rate か delay が負(壊れた値として扱い、キーを繰り返さない)。
     RepeatInfoInvalid,
+    /// 起動したときに `WAYLAND_DEBUG` があったので、自分の環境から外した(通信の中身をログに出さないため)。
+    WaylandDebugRemoved,
     /// SIGTERM で終わる。
     StoppedBySigterm,
     /// SIGINT で終わる。
@@ -61,7 +63,7 @@ pub enum Message {
 
 impl Message {
     /// 出せる文の全部(テストで、ログの行がこの中のどれかであることを確かめる)。
-    pub const ALL: [Message; 24] = [
+    pub const ALL: [Message; 25] = [
         Message::Connected,
         Message::Ready,
         Message::CannotConnect,
@@ -83,6 +85,7 @@ impl Message {
         Message::PollFailed,
         Message::PollOutUnsupported,
         Message::RepeatInfoInvalid,
+        Message::WaylandDebugRemoved,
         Message::StoppedBySigterm,
         Message::StoppedBySigint,
         Message::SignalsNotInstalled,
@@ -123,6 +126,9 @@ impl Message {
             }
             Message::RepeatInfoInvalid => {
                 "the compositor sent a negative repeat_info; held keys are not repeated"
+            }
+            Message::WaylandDebugRemoved => {
+                "WAYLAND_DEBUG was set and has been removed so that input does not reach the log"
             }
             Message::StoppedBySigterm => "stopped by SIGTERM",
             Message::StoppedBySigint => "stopped by SIGINT",

@@ -137,6 +137,11 @@ SNIPPET
     cargo fmt --all
     grep -q 'read_by_mmap(&fd, &mut bytes)?;' "$memfd"
 }
+# WAYLAND_DEBUG を外さない(wayland-backend が、未確定文字や確定した文字を含む通信を、標準エラーへ出す)。
+sabotage_wayland_debug() {
+    sed -i '/^    unsafe { std::env::remove_var("WAYLAND_DEBUG") };$/d' crates/kieli-wayland/src/main.rs
+    ! grep -q 'remove_var("WAYLAND_DEBUG")' crates/kieli-wayland/src/main.rs
+}
 # 押したことを覚えていないキーの「離した」も、アプリへ渡す(配り先を見ない)。
 sabotage_release_leak() {
     sed -i 's|self.pressed.remove(&key)$|self.pressed.remove(\&key).or(Some(Route::Application))|' crates/kieli-wayland/src/routes.rs
@@ -159,6 +164,7 @@ try repeat_stale "test"
 try repeat_spin "test"
 try eintr_stale "test"
 try keymap_mmap "test"
+try wayland_debug "test"
 export KIELI_NO_STD_TARGET=no-such-target-none
 try target_missing "no_std"
 unset KIELI_NO_STD_TARGET
