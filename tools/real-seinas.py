@@ -2,7 +2,7 @@
 """本物の Seinas(入れ子)に kieli-wayland をつなぎ、第 2 段階の完了条件を確かめる。
 
 使い方:
-    python3 -I tools/real-seinas.py --seinas DIR [--kieli PATH] [--scenario passthrough|text-input|repeat|failures|c8|latency|gtk|foot|all]
+    python3 -I tools/real-seinas.py --seinas DIR [--kieli PATH] [--scenario passthrough|text-input|repeat|failures|c8|c8-late|latency|gtk|foot|all]
 
 DIR は、Seinas のリポジトリを clone し、決まったコミットで次をビルドした所(Seinas の作業中のフォルダは使わない):
     cargo build --locked -p seinas-standalone -p seinas -p seinas-test-clients
@@ -34,9 +34,11 @@ failures(7 の 2-5。C7):
     入れ子の seinas を、控えた pid で止めると(SIGTERM。名前で探して止めない)、kieli-wayland は 13 で終わる。
     seinas と kieli-wayland を起こし直すと、また変換できる。
 c8(7 の 2-6。C8。Seinas の main の 764ee1b 以降のテスト用のアプリ。--content-type と content-type の行が要る):
-    kieli-wayland を先につないでから(後からつないだ IME には、Seinas が content_type を送らないため)、
-    パスワードの欄(password,hidden-text,sensitive-data)のアプリを起こす。ひらがなのモードでもキーがそのまま届き、
+    kieli-wayland を先につないでから、パスワードの欄(password,hidden-text,sensitive-data)のアプリを起こす。ひらがなのモードでもキーがそのまま届き、
     未確定文字が出ない。ふつうの欄に戻すと、ひらがなで変換して確定する。もう一度パスワードの欄にすると、直接入力に戻る。
+c8-late(7 の 2-6。C8 の逆の順):
+    パスワードの欄のアプリを先に起こし、後から kieli-wayland をつなぐ。それでもパスワードの欄として扱われ、
+    ひらがなのモードでキーがそのまま届く。ふつうの欄に戻すと、ひらがなで変換して確定する。
 latency(7 の 2-6。C10。all には入れない):
     キーを送ってから、アプリに届くまでの時間を、Kieli が無いとき・Kieli の直接入力のモード・ひらがなのモード
     (未確定文字が届くまで)で 50 回ずつ測り、中央値などを出す。基準の値は運用者が決めるので、判定はしない。
@@ -602,8 +604,7 @@ PASSWORD = "password,hidden-text,sensitive-data"
 def c8(bench, results):
     """7 の 2-6(C8):パスワードの欄では直接入力になり、ふつうの欄に戻ると、元のモードで変換する。
 
-    Seinas は、IME が後からつないだときに、アプリが有効にした入力欄の content_type を IME へ送らない。そのため、
-    kieli-wayland を先につないでから、アプリを起こす。
+    kieli-wayland を先につないでから、アプリを起こす。逆の順は c8_late で確かめる。
     """
     bench.compositors()
     bench.start_kieli()
@@ -638,6 +639,37 @@ def c8(bench, results):
     lines = p.until(r"window: key 23 released$", "C8 の 2 度目のパスワードの欄の i")
     again = "window: key 23 pressed" in lines and not any(line.startswith("window: preedit") for line in lines)
     results.append(("[c8] もう一度パスワードの欄にすると、また直接入力になる", again))
+    results.append(bench.log_check(["kieli.log"]))
+
+
+def c8_late(bench, results):
+    """7 の 2-6(C8 の逆の順):アプリが先にパスワードの欄を有効にし、後から kieli-wayland をつないでも、
+    パスワードの欄として扱われる。IME がつながると、アプリは enter を受けて欄を有効にし直し、
+    入力の種類は activate と done の間に IME へ届く。
+    """
+    bench.compositors()
+    p = bench.window("P", "--text-input", "--content-type", PASSWORD)
+    time.sleep(0.5)
+    bench.start_kieli()
+    bench.wait_ready()
+    p.next_matching(r"window: text-input enter", "後からつないだ IME での P の text-input enter")
+    time.sleep(0.3)
+    bench.tap(KEY_ZENKAKU_HANKAKU)
+    bench.tap(KEY_A, KEY_K)
+    lines = p.until(r"window: key 37 released$", "C8 の逆の順のパスワードの欄の a と k")
+    direct = ["window: key 30 pressed", "window: key 30 released", "window: key 37 pressed"]
+    keys = [line for line in lines if line.startswith("window: key ")]
+    no_preedit = not any(line.startswith("window: preedit") for line in lines)
+    results.append((f"[c8-late] アプリが先でも、パスワードの欄では、ひらがなのモードでキーがそのまま届く(届いたキー: {keys})",
+                    keys[:3] == direct and no_preedit))
+    say(p, "content-type normal")
+    p.next_matching(r"window: content-type 0 0$", "C8 の逆の順のふつうの欄への切り替え")
+    time.sleep(0.3)
+    bench.tap(KEY_A)
+    p.next_matching(r"window: preedit あ$", "C8 の逆の順のふつうの欄の「あ」")
+    bench.tap(KEY_ENTER)
+    p.next_matching(r"window: applied commit あ$", "C8 の逆の順のふつうの欄の確定「あ」")
+    results.append(("[c8-late] ふつうの欄に戻すと、ひらがなで変換して確定する", True))
     results.append(bench.log_check(["kieli.log"]))
 
 
@@ -883,8 +915,8 @@ def main():
     parser = argparse.ArgumentParser()
     parser.add_argument("--seinas", required=True, type=Path)
     parser.add_argument("--kieli", type=Path, default=ROOT / "target/debug/kieli-wayland")
-    parser.add_argument("--scenario", choices=["passthrough", "text-input", "repeat", "failures", "c8", "latency", "gtk", "foot",
-                                                   "all"],
+    parser.add_argument("--scenario", choices=["passthrough", "text-input", "repeat", "failures", "c8", "c8-late", "latency",
+                                                   "gtk", "foot", "all"],
                         default="all")
     args = parser.parse_args()
     seinas_dir = args.seinas.resolve()
@@ -893,9 +925,9 @@ def main():
     print(f"seinas: {git_head(seinas_dir)}({seinas_dir})")
 
     scenarios = {"passthrough": passthrough, "text-input": text_input, "repeat": repeat, "failures": failures,
-                 "c8": c8, "latency": latency, "gtk": gtk, "foot": foot}
+                 "c8": c8, "c8-late": c8_late, "latency": latency, "gtk": gtk, "foot": foot}
     # all は、本物のアプリの場面を含まない(アプリを入れていない手元でも回せるように)。
-    names = (["passthrough", "text-input", "repeat", "failures", "c8"] if args.scenario == "all"
+    names = (["passthrough", "text-input", "repeat", "failures", "c8", "c8-late"] if args.scenario == "all"
              else [args.scenario])
     results = []
     for name in names:

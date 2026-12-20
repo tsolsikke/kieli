@@ -36,7 +36,9 @@
 | ふつうの欄に戻すと、元のモード(ひらがな)で変換する | content_type を purpose 0 に戻すと、a で未確定文字「あ」 | アプリの標準入力の `content-type normal` で戻すと、a で `window: preedit あ`、Enter で `window: applied commit あ` |
 | もう一度パスワードの欄にすると、直接入力に戻る | (確かめていない) | `content-type password,hidden-text,sensitive-data` で戻すと、i が `window: key 23` で届き、未確定文字は出ない |
 
-制限:Seinas は、アプリが入力欄を有効にした後で IME がつながったときに、その欄の content_type を IME へ送らない(Seinas の側の課題)。そのため、c8 の場面は、kieli-wayland を先につないでから、アプリを起こす。逆の順(アプリが先)では、パスワードの欄でも変換してしまう(推測。この記録では試していない)。
+(2026-12-21 に取り消し)制限:Seinas は、アプリが入力欄を有効にした後で IME がつながったときに、その欄の content_type を IME へ送らない(Seinas の側の課題)。そのため、c8 の場面は、kieli-wayland を先につないでから、アプリを起こす。逆の順(アプリが先)では、パスワードの欄でも変換してしまう(推測。この記録では試していない)。
+
+訂正(2026-12-21):上の制限は誤りだった。後からつないだ IME にも、content_type は届く。IME がつながると、アプリは enter を受けて欄を有効にし直し、入力の種類は activate と done の間に届く。Seinas の側で調べ直して分かった(Seinas の 872f6b8 で、`docs/ime.md` の記載を直し、テストを足した)。12-13 の Seinas の確かめで、テストのヘルパーが行を捨てていたための見間違いだった。2026-12-21 に、`tools/real-seinas.py` に c8-late の場面(アプリを先に起こし、後から kieli-wayland をつなぐ)を足し、Seinas 764ee1b のまま通ることを確かめた(2 件と、ログの確かめ 1 件)。content_type を無視するように壊した kieli-wayland では、パスワードの欄に「あ」が出て落ちることも確かめた。
 
 ## C10:遅れの測定
 

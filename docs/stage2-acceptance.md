@@ -2,7 +2,7 @@
 
 第 2 段階(kieli-wayland と、Seinas との統合)の完了条件 C1〜C15(`docs/stage2-design.md` の 6)と、それぞれを何で確かめたかの表です。
 
-この表は 2026-12-20 の時点のものです。第 2 段階を完了とするかは、運用者の手の確かめ(`docs/stage2-manual-check.md`)の後に、レビューの側が決めます。
+この表は 2026-12-21 の時点のものです。第 2 段階を完了とするかは、運用者の手の確かめ(`docs/stage2-manual-check.md`)の後に、レビューの側が決めます。
 
 ## 1. 確かめに使ったもの
 
@@ -31,7 +31,7 @@
 | C5 | フォーカスの切り替えで未確定文字が取り消され、前のアプリへの応答が新しいアプリへ入らない。モードは引き継ぐ | `c5_deactivate_cancels_and_the_mode_is_kept`、`ime::tests::deactivate_cancels_and_sends_nothing_and_the_mode_is_kept` | text-input の C5(新しいウィンドウ、Alt+F6) | 手順 4 | 偽と本物は確かめた。手は確かめ待ち |
 | C6 | 確定してから渡す順(commit_string → commit → virtual-keyboard の key)で、本物のアプリで確定が先に効く | `c6_an_unused_key_is_sent_after_the_commit`、`ime::tests::an_unused_key_commits_first_then_goes_to_the_application` | text-input の C6、gtk の C6(Ctrl+A・Ctrl+Left。アプリの WAYLAND_DEBUG の記録と画面)、foot の C6(Ctrl+A・Ctrl+Left。端末へ届いたバイト列) | 手順 3 | 偽と本物は確かめた |
 | C7 | 切断・緊急解除で、アプリに未確定文字や押されたキーが残らず、次のキーが直接届く。繰り返しを止め、持ち越さずに終わる。EAGAIN・部分送信・EINTR で止まらず、空回りしない | `tests/failures.rs` の切断の 3 件と EINTR の 2 件、`tests/send_stall.rs` の 8 件、`wait::tests` の 9 件、`sigterm_ends_the_ime_cleanly`・`sigint_ends_the_ime_cleanly` | passthrough の緊急解除、failures(未確定文字と繰り返しがあるときの緊急解除、解除の直後のつなぎ直し、seinas の再起動) | 手順 5 | 偽と本物は確かめた。手は確かめ待ち |
-| C8 | パスワードの欄で直接入力になり、ふつうの欄に戻ると元のモードで変換する | `c8_a_password_field_is_direct_and_the_mode_comes_back`、`ime::tests::a_password_field_is_direct_and_the_mode_comes_back`、`ime::tests::activate_resets_an_earlier_content_type`、`ime::tests::moving_to_a_hidden_field_drops_the_preedit` | c8(テスト用のアプリの `--content-type password,hidden-text,sensitive-data` と、`content-type` の行での切り替え) | 手順 6 | 偽と本物は確かめた。制限:Seinas は、アプリが欄を有効にした後でつないだ IME に content_type を送らない(Seinas の側の課題)。本物の場面は、kieli-wayland を先につなぐ |
+| C8 | パスワードの欄で直接入力になり、ふつうの欄に戻ると元のモードで変換する | `c8_a_password_field_is_direct_and_the_mode_comes_back`、`ime::tests::a_password_field_is_direct_and_the_mode_comes_back`、`ime::tests::activate_resets_an_earlier_content_type`、`ime::tests::moving_to_a_hidden_field_drops_the_preedit` | c8(テスト用のアプリの `--content-type password,hidden-text,sensitive-data` と、`content-type` の行での切り替え)、c8-late(アプリを先に起こし、後から kieli-wayland をつなぐ) | 手順 6 | 偽と本物は確かめた。つなぐ順の制限は無い(2026-12-21 に取り消した。下の 3) |
 | C9 | 消費したキーは repeat_info に従って繰り返し、遅れた分をまとめない。途中で消費しなくなってもアプリへ急に渡さない。切り替えのキーの長押しは 1 回だけ | `tests/repeat.rs` の 9 件、`repeat::tests` の 8 件(時計を差し替えたもの) | repeat(a・Backspace・左・Shift の変化) | 手順 7 | 偽と本物は確かめた。手は確かめ待ち |
 | C10 | キーを押してからアプリに未確定文字が出るまでの時間を測る。基準(暫定、2026-12-19):Kieli が足す遅れ(Kieli が無いときとの差)が、中央値で 5 ms 以下、90 % 点で 10 ms 以下 | ― | latency(release、50 回ずつ。2026-12-20、Kieli 3ec89de)。足した遅れは、直接入力が中央値 0.15 ms・90 % 点 0.14 ms、未確定文字が中央値 0.10 ms・90 % 点 0.10 ms | ― | 暫定の基準を満たした(`docs/records/2026-12-20-stage2-2-6-latency-keymap.md`) |
 | C11 | keymap の変更で、新しい keymap で読み、virtual-keyboard にも渡す。繰り返しは止まる | `a_new_keymap_reaches_the_virtual_keyboard`、`keymap::tests::a_new_keymap_replaces_the_old_one` | ― | ― | 偽だけ確かめた。本物は持ち越し:Seinas の Smithay に、keymap の変更を grab へ送る 8a270232 が、まだ入っていない(Seinas の `docs/smithay-patches.md` の「取り込む候補」) |
@@ -45,6 +45,9 @@
 | もの | 中身 | 持ち越す先 |
 | --- | --- | --- |
 | C11 の本物 | Seinas が Smithay の 8a270232 を取り込むまで、入れ子で親の keymap に置き換わると、Kieli は古い keymap のままキーを読む(設計文書の 2.3) | Seinas の側の作業の後 |
-| C8 の順の制限 | アプリが入力欄を有効にした後でつないだ IME には、content_type が届かない | Seinas の側の課題 |
 | ZeikOS の上での動き | 届いた keymap は `pread` で読むので、今の ZeikOS(`pread64` が ENOSYS)では読めずに終わる(決まった文を出す)。ZeikOS では、Seinas の IME のソケットの道もまだ通らない | ZeikOS と Seinas の側の作業の後 |
 | 手の確かめ | 手順 1〜8 | 運用者の都合に合わせる。12-31 までに済まなければ持ち越す |
+
+取り消したもの:
+
+- C8 の順の制限(2026-12-19 に書いた「アプリが入力欄を有効にした後でつないだ IME には、content_type が届かない」と、「kieli-wayland を先につなぐ」という注意)は、2026-12-21 に取り消した。Seinas の側で調べ直した結果、IME がつながるとアプリが欄を有効にし直し、入力の種類は activate と done の間に届くことが分かった(Seinas の 872f6b8 で、`docs/ime.md` の記載を直し、テストを足した)。12-13 の Seinas の確かめで、テストのヘルパーが行を捨てていたための見間違いだった。Kieli の側でも、c8-late の場面で、Seinas 764ee1b のまま、後からつないだ kieli-wayland でパスワードの欄が直接入力になることを確かめた。
