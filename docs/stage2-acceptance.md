@@ -2,7 +2,7 @@
 
 第 2 段階(kieli-wayland と、Seinas との統合)の完了条件 C1〜C15(`docs/stage2-design.md` の 6)と、それぞれを何で確かめたかの表です。
 
-この表は 2026-12-19 の時点のものです。第 2 段階を完了とするかは、運用者の手の確かめ(`docs/stage2-manual-check.md`)の後に、レビューの側が決めます。
+この表は 2026-12-20 の時点のものです。第 2 段階を完了とするかは、運用者の手の確かめ(`docs/stage2-manual-check.md`)の後に、レビューの側が決めます。
 
 ## 1. 確かめに使ったもの
 
@@ -33,7 +33,7 @@
 | C7 | 切断・緊急解除で、アプリに未確定文字や押されたキーが残らず、次のキーが直接届く。繰り返しを止め、持ち越さずに終わる。EAGAIN・部分送信・EINTR で止まらず、空回りしない | `tests/failures.rs` の切断の 3 件と EINTR の 2 件、`tests/send_stall.rs` の 8 件、`wait::tests` の 9 件、`sigterm_ends_the_ime_cleanly`・`sigint_ends_the_ime_cleanly` | passthrough の緊急解除、failures(未確定文字と繰り返しがあるときの緊急解除、解除の直後のつなぎ直し、seinas の再起動) | 手順 5 | 偽と本物は確かめた。手は確かめ待ち |
 | C8 | パスワードの欄で直接入力になり、ふつうの欄に戻ると元のモードで変換する | `c8_a_password_field_is_direct_and_the_mode_comes_back`、`ime::tests::a_password_field_is_direct_and_the_mode_comes_back`、`ime::tests::activate_resets_an_earlier_content_type`、`ime::tests::moving_to_a_hidden_field_drops_the_preedit` | c8(テスト用のアプリの `--content-type password,hidden-text,sensitive-data` と、`content-type` の行での切り替え) | 手順 6 | 偽と本物は確かめた。制限:Seinas は、アプリが欄を有効にした後でつないだ IME に content_type を送らない(Seinas の側の課題)。本物の場面は、kieli-wayland を先につなぐ |
 | C9 | 消費したキーは repeat_info に従って繰り返し、遅れた分をまとめない。途中で消費しなくなってもアプリへ急に渡さない。切り替えのキーの長押しは 1 回だけ | `tests/repeat.rs` の 9 件、`repeat::tests` の 8 件(時計を差し替えたもの) | repeat(a・Backspace・左・Shift の変化) | 手順 7 | 偽と本物は確かめた。手は確かめ待ち |
-| C10 | キーを押してからアプリに未確定文字が出るまでの時間を測る | ― | latency(50 回ずつ。Kieli が入ることで増えた分は、中央値で 0.2〜0.3 ms) | ― | 測った。基準の値は運用者が決める(判定していない) |
+| C10 | キーを押してからアプリに未確定文字が出るまでの時間を測る。基準(暫定、2026-12-19):Kieli が足す遅れ(Kieli が無いときとの差)が、中央値で 5 ms 以下、90 % 点で 10 ms 以下 | ― | latency(release、50 回ずつ。2026-12-20、Kieli 3ec89de)。足した遅れは、直接入力が中央値 0.15 ms・90 % 点 0.14 ms、未確定文字が中央値 0.10 ms・90 % 点 0.10 ms | ― | 暫定の基準を満たした(`docs/records/2026-12-20-stage2-2-6-latency-keymap.md`) |
 | C11 | keymap の変更で、新しい keymap で読み、virtual-keyboard にも渡す。繰り返しは止まる | `a_new_keymap_reaches_the_virtual_keyboard`、`keymap::tests::a_new_keymap_replaces_the_old_one` | ― | ― | 偽だけ確かめた。本物は持ち越し:Seinas の Smithay に、keymap の変更を grab へ送る 8a270232 が、まだ入っていない(Seinas の `docs/smithay-patches.md` の「取り込む候補」) |
 | C12 | text-input を使わないアプリでは変換せず、キーがそのまま届く。欄の外でも、切り替えのキーだけは消費する | `c12_outside_a_field_keys_pass_and_only_the_switch_key_is_consumed`、`ime::tests::outside_a_field_only_the_switch_keys_are_consumed` | text-input の C12 | ― | 確かめた |
 | C13 | 入れ子(WSLg)で、親の IME との二重変換が起きない | ― | ― | 手順 8 | 運用者の確かめ待ち |
