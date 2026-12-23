@@ -24,7 +24,7 @@
 
 ## kieli-core の境目
 
-kieli-core は、変換の規則と、入力セッションの状態だけを持ちます。OS や表示の仕組みとのやりとりは、接続層(kieli-cli、kieli-wayland、将来の TSF の接続層)が受け持ちます。くわしい形は `docs/design.md` にあります。
+kieli-core は、ローマ字の規則と、入力の状態(選んでいる文節と候補、確定と取り消しを含む)だけを持ちます。かな漢字変換の辞書の検索・コストの計算・変換の結果は、別の crate の kieli-convert(no_std + alloc。第 3 段階で作る)が持ちます。ファイルの読み込みと設定は、外側の接続層が受け持ちます。OS や表示の仕組みとのやりとりは、接続層(kieli-cli、kieli-wayland、将来の TSF の接続層)が受け持ちます。くわしい形は `docs/design.md` にあります。
 
 - `no_std` + `alloc` にする。Wayland の型・fd・serial・COM・描画・OS 固有のキーコードを持ち込まない。
 - 入力は、「文字・Backspace・確定・取消」などに正規化したイベントで受ける。結果は「消費したか・未確定文字・確定文字」で返す。
